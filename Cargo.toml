@@ -1,0 +1,16 @@
+[package]
+name = "vground"
+version = "0.1.0"
+edition = "2021"
+description = "Estimate gravity from a 3D model or splat and write it upright"
+
+# No dependencies, deliberately. The whole numerical budget here is a quartic
+# moment tensor (15 accumulators) and a Rodrigues rotation, so pulling nalgebra
+# for one eigen-free sweep would be pure weight. Model I/O is delegated to
+# gsbox, which removes the only other reason to take a dependency.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

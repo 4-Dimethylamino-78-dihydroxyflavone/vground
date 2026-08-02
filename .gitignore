@@ -1,0 +1,6 @@
+/target
+/dist
+
+# gsbox is bundled beside vground at package time, not tracked in this repo.
+gsbox.exe
+gsbox
