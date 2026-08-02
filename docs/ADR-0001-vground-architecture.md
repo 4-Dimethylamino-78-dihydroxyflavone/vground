@@ -151,7 +151,7 @@ just compressed formats — acceptable given it is bundled anyway.
 | Cost | ~1 week to a useful v1 |
 | Correctness risk | Low — the risky half is delegated to measured-correct code |
 | Deps | Near-zero (see below) |
-| Standalone | Qualified — needs gsbox for compressed formats; ships beside it |
+| Standalone | Qualified — needs gsbox for **every** format (see refinement below); ships beside it |
 
 **Pros:** full stated contract; no codec reimplementation; one re-quantization
 generation, not two; the interesting code is 100% of the code.
@@ -182,11 +182,17 @@ architectural purity about subprocesses.
 zero-install bundle, and C dilutes that: the vground bundle must ship `gsbox.exe`
 beside `vground.exe`. That is a packaging fact, not a design flaw — the same
 `package.ps1` pattern covers it, and it is a 20 MB Go binary next to a 2 MB Rust
-one. The PLY path stays dependency-free, so the *most common* case
-(3DGS training output) never invokes it.
+one. ~~The PLY path stays dependency-free, so the *most common* case (3DGS
+training output) never invokes it.~~ — see the correction below.
 
 **B is not a rival so much as a subset**, and it is retained as a flag. Any
 scripted or CI use gets B's behaviour for free.
+
+*Superseded during implementation:* the paragraph above originally argued that
+"the ply path stays dependency-free, so the most common case never invokes
+gsbox". The refinement that removed the native ply writer made that false —
+gsbox is located before anything else and is required for **every** run, ply
+included, `--dry-run` included.
 
 ### Why Rust, not Go
 
@@ -266,20 +272,27 @@ as the existing pipeline — which preserves existing yaw and is least-surprise.
 
 ## Interface
 
+As shipped in v0.1.0 (`--recenter` was in the original sketch and is **not**
+implemented — it is deferred, see below):
+
 ```
-vground <input> [-o <output>] [--up-axis y|z] [--flip] [--dry-run]
-                [--emit-matrix] [--recenter] [--gsbox <path>]
+vground <input> [-o <output>] [--to <ext>] [--up-axis y|z] [--cameras <path>]
+                [--flip] [--dry-run] [--emit-matrix] [--sample <n>]
+                [--gsbox <path>] [--selftest]
 ```
 
 - **Default output:** `[input_stem]_upright_vground.[same ext]`, per the contract.
+- **`-o` selects the format** when its extension names one and `--to` is absent;
+  `--to` wins over it, with a warning when the two disagree.
 - **Default `--up-axis y`**, matching glTF, three.js and the existing pipeline's
   `_rodrigues(up, [0,1,0])`. `--up-axis z` for CloudCompare / QGIS / Blender —
   which the pipeline's own exporters already target, so this is not hypothetical.
 - **Same-stem refusal:** an input already ending `_upright_vground` is refused
   rather than double-rotated, mirroring vfold's same-stem guard.
-- **gsbox discovery:** `--gsbox`, then `VGROUND_GSBOX`, then `PATH`, then
-  alongside the executable. Absent and needed → a clear error naming the
-  conversion the user can do instead, never a silent wrong-format write.
+- **gsbox discovery:** `--gsbox`, then `VGROUND_GSBOX`, then alongside the
+  executable, then `PATH`. An explicit `--gsbox` that cannot run is an error
+  rather than a fall-through, so a typo can never silently select a *different*
+  gsbox. Absent → a clear error, never a silent wrong-format write.
 
 ---
 
@@ -328,7 +341,13 @@ vground <input> [-o <output>] [--up-axis y|z] [--flip] [--dry-run]
        or a sparse dir. Cross-validated — the two parsers return identical
        centres for all 1680 quarry poses.
 10. [ ] `package.ps1` bundling both binaries.
-11. [ ] `README.md` / `AGENTS.md` in vfold's voice.
+11. [x] `README.md`, `USAGE.md` and `AGENTS.md` in vfold's voice.
+12. [x] Hardened the self-test. The original fixture was three identity-rotation,
+        isotropic, SH-free points — it could only ever check *positions*, so a
+        gsbox build that stopped rotating quaternions or SH would have passed it
+        cleanly, which is the exact failure it was written to catch. The fixture
+        now carries anisotropic scales, distinct non-identity orientations and
+        non-zero SH to degree 3, and the test asserts Fact 1 as well as Fact 2.
 
 **Deferred to v1.1+:** triangle-mesh GLB (set the root node transform — lossless
 and instant on multi-GB files, versus baking every vertex), OBJ/LAZ, `--yaw manhattan`,
@@ -364,7 +383,8 @@ camera centres sit at median z = +0.22 while the scene sits at median
 z = −131.5 — cameras above terrain, therefore +Z up.
 
 **But the axis was easy and the sign was luck.** The axis landed within 1.1° of
-+Z. The sign survived on a net vote of **+0.03**, with two of five cues voting
++Z. The sign survived on a net vote of **+0.012** out of ±1 (the `confidence
+0.03` on the run line is `2.5 × |vote|`, not the vote), with two of five cues voting
 *wrong*:
 
 | cue | value | verdict |
@@ -453,6 +473,85 @@ failure mode `dvlt_postprocess.py` documents for tunnels.
 
 Geometry-only remains the default, because a splat handed to you by someone else
 rarely arrives with its poses.
+
+### How fragile the cue-only sign really is (2026-08-03)
+
+The "+0.012 net vote" above understated the problem. Re-running the same file at
+five `--sample` sizes perturbs the cues enough to flip the answer, while the axis
+is essentially invariant. Ground truth is `+Z`:
+
+| `--sample` | axis | cue-only sign | with `--cameras` |
+|---|---|---|---|
+| 10,000 | ±Z | `-Z` **wrong** | `+Z` ✓ |
+| 100,000 | ±Z | `-Z` **wrong** | `+Z` ✓ |
+| **400,000** (default) | ±Z | `+Z` ✓ | `+Z` ✓ |
+| 1,000,000 | ±Z | `-Z` **wrong** | `+Z` ✓ |
+| 4,992,606 (all) | ±Z | `-Z` **wrong** | `+Z` ✓ |
+
+Every axis lands within 0.03 of ±Z and the reported angle spans only
+88.48°–90.06°, so the axis estimator is doing its job across a 500× range of
+sample sizes. **Only the sign moves**, and the default sample size is the one
+that happens to be right — the kind of coincidence that hides a defect rather
+than revealing one.
+
+This retires the earlier framing that vground "agreed with two independent
+ground truths" on the quarry. It did, at the default sample size. The method did
+not; `--cameras` did, at every sample size tested. Two conclusions:
+
+- The camera sidecar is not a convenience, it is the load-bearing component for
+  sign. Its priority in §Action Items was correct and if anything understated.
+- The open question below is not about *weights*. Reweighting five cues cannot
+  fix a set where the two most structural members invert with capture geometry
+  and the rest are near-zero on aerial data.
+
+---
+
+## Documentation review (2026-08-03)
+
+Writing README/USAGE/AGENTS meant stating the behaviour precisely, and an
+adversarial pass over those claims against the source found defects the
+happy-path testing had not. Fixed in code:
+
+1. **The overwrite guard did not work.** `output == input` is an exact `PathBuf`
+   comparison; Rust compares components byte-wise and case-sensitively while
+   NTFS is case-insensitive. `vground x.ply -o X.ply` therefore handed gsbox the
+   same file as `-i` and `-o` and **destroyed the input in place** — reproduced,
+   with the hash and size changing and one file left on disk. A relative `-o`
+   against an absolute input slipped through the same way. Now compares
+   canonicalised parents plus case-folded file names.
+
+2. **`--selftest` asserted almost nothing.** Covered above; the fixture could not
+   detect the failure it existed to catch.
+
+3. **An explicit `--gsbox` that could not run fell through** to `VGROUND_GSBOX` /
+   exe-dir / `PATH`, silently running a *different* gsbox than the one named. Now
+   an error.
+
+4. **`-o out.spz` on a ply input wrote ply bytes into a `.spz` file.** The format
+   came only from `--to` or the input extension. `-o`'s extension now selects the
+   format; `--to` still wins, with a warning when they disagree.
+
+5. Flag-as-value (`-o --dry-run` silently set the output filename to
+   `"--dry-run"`), no `ply` magic check, silent truncated-payload estimates, and
+   unchecked offset arithmetic in `images.bin` — all closed.
+
+6. Reporting: `margin` compared a *refined* best against an *unrefined*
+   runner-up, biasing it upward; the `rotate` line printed Euler angles at 4
+   decimals while invoking gsbox with 6; the `axis` line showed the pre-sign
+   estimate with no indication it was unsigned; `sign.vote` silently changed
+   units when cameras decided. Fixed, and `sign.source` added to the JSON.
+
+And one claim retracted rather than fixed: an earlier draft of AGENTS.md offered
+"re-run vground on its own output; ≈0° means correct, ~180° means the sign was
+wrong" as a cheap verification. **It is backwards.** Every cue depends only on
+`dot(pos, u)` and `dot(normal, u)`, so all five are invariant under the rotation
+just applied and odd under `u → −u`; a geometry-only run reproduces its own sign
+decision on its own output and re-estimates to ≈0° whether that decision was
+right or wrong. Demonstrated on a synthetic pit with known `up = +Z`: the run
+that resolved `−Z` re-estimated to 0.001°, the correctly-signed one to 179.999°.
+The round trip validates the axis and the write. Nothing geometric validates the
+sign — which is the same conclusion the `--sample` sweep reached from the other
+direction.
 
 ---
 

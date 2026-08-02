@@ -97,6 +97,10 @@ impl Moments {
 pub struct Axis {
     pub up: [f64; 3],
     pub score: f64,
+    /// Best coarse-grid score, before refinement. `runner_up` is also a coarse
+    /// figure, so the margin must be computed against this rather than against
+    /// the refined `score` — otherwise refinement inflates the margin.
+    pub coarse_score: f64,
     /// Best score among directions at least 20° away. A margin near zero means
     /// the sweep found no decisive axis and the answer should not be trusted.
     pub runner_up: f64,
@@ -127,6 +131,7 @@ pub fn gravity_axis(normal: &[[f64; 3]], nw: &[f64]) -> Result<Axis, String> {
             best = u;
         }
     }
+    let coarse_score = best_s;
     // Runner-up before refinement: the honest question is whether a *different*
     // axis explains the scene nearly as well, not whether a neighbouring
     // direction does.
@@ -169,6 +174,7 @@ pub fn gravity_axis(normal: &[[f64; 3]], nw: &[f64]) -> Result<Axis, String> {
     Ok(Axis {
         up: best,
         score: best_s,
+        coarse_score,
         runner_up,
         horiz_frac: if tw > 0.0 { hw / tw } else { 0.0 },
     })

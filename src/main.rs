@@ -20,8 +20,10 @@ USAGE
   Writes <input_stem>_upright_vground.<ext> beside the input.
 
 OPTIONS
-  -o, --output <file>   output path (default: alongside the input)
-      --to <ext>        output format: ply|splat|spx|spz|sog|glb (default: same as input)
+  -o, --output <file>   output path; its extension picks the format
+                        (default: alongside the input, same format)
+      --to <ext>        output format: ply|splat|spx|spz|sog|glb; overrides the
+                        extension of --output (default: same as input)
       --up-axis <y|z>   which axis 'up' means (default: y — glTF, three.js)
                         use z for CloudCompare / QGIS / Blender
       --cameras <path>  transforms.json, COLMAP images.bin/.txt, or a sparse dir.
@@ -29,7 +31,7 @@ OPTIONS
       --flip            invert the estimated up direction
       --dry-run         estimate and report, write nothing
       --emit-matrix     print the rotation as JSON on stdout
-      --sample <n>      splats to sample for estimation (default: 400000)
+      --sample <n>      splats to sample for estimation (min 1000, default: 400000)
       --gsbox <path>    path to the gsbox binary
       --selftest        verify gsbox's rotation convention, then exit
   -h, --help            this
@@ -81,8 +83,17 @@ fn parse() -> Result<Args, String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
+        // Reject a flag where a value belongs. Without this, `-o --dry-run`
+        // silently sets the output path to the literal string "--dry-run" and
+        // loses the flag.
         let next = |i: usize, what: &str| -> Result<String, String> {
-            argv.get(i + 1).cloned().ok_or_else(|| format!("{what} needs a value"))
+            match argv.get(i + 1) {
+                Some(v) if v.starts_with("--") => {
+                    Err(format!("{what} needs a value, but got the flag `{v}`"))
+                }
+                Some(v) => Ok(v.clone()),
+                None => Err(format!("{what} needs a value")),
+            }
         };
         match argv[i].as_str() {
             "-h" | "--help" => {
@@ -175,13 +186,32 @@ fn run() -> Result<(), String> {
         ));
     }
 
-    let to = a.to.clone().unwrap_or_else(|| from.clone());
+    // An explicit `-o something.spz` names the format the user wants. Honouring
+    // only `--to` would happily write ply bytes into a file called .spz.
+    let out_ext = a.output.as_deref().map(ext);
+    let to = match (&a.to, &out_ext) {
+        (Some(t), _) => t.clone(),
+        (None, Some(e)) if gsbox::FORMATS.contains(&e.as_str()) => e.clone(),
+        _ => from.clone(),
+    };
+    if let (Some(t), Some(e)) = (&a.to, &out_ext) {
+        if t != e && !e.is_empty() {
+            eprintln!(
+                "[vground] warn    --to {t} but the output is named `.{e}`; writing {t} data \
+                 under a .{e} name"
+            );
+        }
+    }
     let sub = gsbox::subcommand(&from, &to)?;
     let output = a.output.clone().unwrap_or_else(|| {
         input.with_file_name(format!("{stem}{SUFFIX}.{to}"))
     });
-    if output == input {
-        return Err("output would overwrite the input".into());
+    if same_file(&input, &output) {
+        return Err(format!(
+            "output would overwrite the input ({} and {} are the same file)",
+            input.display(),
+            output.display()
+        ));
     }
 
     // ── read ─────────────────────────────────────────────────────────────────
@@ -215,6 +245,13 @@ fn run() -> Result<(), String> {
         commas(cloud.sampled),
         cloud.flat_frac * 100.0
     );
+    if cloud.truncated {
+        eprintln!(
+            "[vground] warn    the ply payload ends before its header's vertex count — the file \
+             is truncated. Estimating on the {} splats that were readable.",
+            commas(cloud.sampled)
+        );
+    }
     if cloud.flat_frac < 0.15 {
         eprintln!(
             "[vground] warn    only {:.0}% of sampled splats are flat enough to carry a \
@@ -225,9 +262,10 @@ fn run() -> Result<(), String> {
 
     // ── estimate ─────────────────────────────────────────────────────────────
     let ax = estimate::gravity_axis(&cloud.normal, &cloud.nw)?;
-    let margin = if ax.score > 0.0 { 1.0 - ax.runner_up / ax.score } else { 0.0 };
+    // Both figures are coarse-grid, so the comparison is like-for-like.
+    let margin = if ax.coarse_score > 0.0 { 1.0 - ax.runner_up / ax.coarse_score } else { 0.0 };
     eprintln!(
-        "[vground] axis    [{:+.3}, {:+.3}, {:+.3}]  score {:.4}  runner-up {:.4} \
+        "[vground] axis    ±[{:+.3}, {:+.3}, {:+.3}]  score {:.4}  runner-up {:.4} \
          (margin {:.0}%)  horizontal {:.0}%",
         ax.up[0], ax.up[1], ax.up[2], ax.score, ax.runner_up, margin * 100.0, ax.horiz_frac * 100.0
     );
@@ -242,6 +280,9 @@ fn run() -> Result<(), String> {
         &cloud.pos, &cloud.col, &cloud.area, &cloud.normal, &cloud.nw, ax.up,
     );
     let (mut vote, mut conf) = estimate::resolve_sign(&cues);
+    // `vote` changes units when cameras decide it (cue score vs camera/scene
+    // separation), so the JSON records which one produced the answer.
+    let mut sign_src = "cues";
     eprintln!(
         "[vground] sign    {}  confidence {:.2}   \
          (edge {:+.2}  area {:+.2}  horiz {:+.2}  colour {:+.2}  mass {:+.2})",
@@ -257,9 +298,11 @@ fn run() -> Result<(), String> {
         let cams = cameras::load(cp)?;
         let v = cameras::verdict(&cams.centres, &cloud.pos, ax.up);
         if v.decisive {
-            let agrees = (v.sep > 0.0) == (vote >= 0.0);
+            let above = v.sep > 0.0;
+            let agrees = above == (vote >= 0.0);
             vote = v.sep;
             conf = 1.0;
+            sign_src = "cameras";
             eprintln!(
                 "[vground] cameras {} poses ({}): centres at {:+.3}, scene at {:+.3} along the \
                  axis — cameras {} the scene, so sign is {} ({} the geometric vote)",
@@ -267,8 +310,8 @@ fn run() -> Result<(), String> {
                 cams.source,
                 v.cam_med,
                 v.scene_med,
-                if v.sep > 0.0 { "above" } else { "below" },
-                if v.sep >= 0.0 { "as-estimated" } else { "INVERTED" },
+                if above { "above" } else { "below" },
+                if above { "as-estimated" } else { "INVERTED" },
                 if agrees { "confirming" } else { "OVERRIDING" }
             );
         } else {
@@ -308,9 +351,13 @@ fn run() -> Result<(), String> {
         .clamp(-1.0, 1.0)
         .acos()
         .to_degrees();
+    // Prints the RESOLVED up (sign applied), not the unsigned axis above, and
+    // at the same precision gsbox is actually invoked with, so the line is a
+    // faithful reproduction of the command that ran.
     eprintln!(
-        "[vground] rotate  {angle:.2}° to {}-up   ->  -rx {rx:.4} -ry {ry:.4} -rz {rz:.4}",
-        ["x", "y", "z"][a.up_axis]
+        "[vground] rotate  up = [{:+.3}, {:+.3}, {:+.3}]   {angle:.2}° to {}-up   ->  \
+         -rx {rx:.6} -ry {ry:.6} -rz {rz:.6}",
+        up[0], up[1], up[2], ["x", "y", "z"][a.up_axis]
     );
 
     if a.emit {
@@ -320,7 +367,7 @@ fn run() -> Result<(), String> {
 \"rotation\":[[{:.9},{:.9},{:.9}],[{:.9},{:.9},{:.9}],[{:.9},{:.9},{:.9}]],\
 \"euler_deg\":{{\"rx\":{:.6},\"ry\":{:.6},\"rz\":{:.6},\"order\":\"R = Rz*Ry*Rx\"}},\
 \"score\":{:.9},\"runner_up\":{:.9},\"margin\":{:.6},\"horiz_frac\":{:.6},\
-\"sign\":{{\"vote\":{:.6},\"confidence\":{:.6},\"edge\":{:.6},\"area\":{:.6},\
+\"sign\":{{\"source\":\"{}\",\"vote\":{:.6},\"confidence\":{:.6},\"edge\":{:.6},\"area\":{:.6},\
 \"horiz\":{:.6},\"colour\":{:.6},\"mass\":{:.6}}}}}",
             json_str(&input.to_string_lossy()),
             json_str(&output.to_string_lossy()),
@@ -332,13 +379,8 @@ fn run() -> Result<(), String> {
             r[2][0], r[2][1], r[2][2],
             rx, ry, rz,
             ax.score, ax.runner_up, margin, ax.horiz_frac,
-            vote, conf, cues.edge, cues.area, cues.horiz, cues.colour, cues.mass
+            sign_src, vote, conf, cues.edge, cues.area, cues.horiz, cues.colour, cues.mass
         );
-    }
-
-    if a.dry_run {
-        eprintln!("[vground] dry-run nothing written");
-        return Ok(());
     }
 
     // Measured, not assumed (ADR-0001 Validation): gsbox round-trips through
@@ -346,12 +388,20 @@ fn run() -> Result<(), String> {
     // colour, opacity and SH. For spz/sog/splat that loss is inherent to the
     // container. For ply it is not, and a float32 master silently becoming
     // 8-bit is exactly the kind of thing that should never be silent.
+    //
+    // Printed before the dry-run return so a dry run shows every consequence
+    // the real run would have.
     if to == "ply" {
         eprintln!(
             "[vground] note    gsbox re-encodes via its 8-bit splat model: splat orientation \
              shifts ~0.9° median, colour/opacity/SH quantise to 8 bits. Positions and scales \
              are exact. Keep the original as the master."
         );
+    }
+
+    if a.dry_run {
+        eprintln!("[vground] dry-run nothing written");
+        return Ok(());
     }
 
     // ── apply ────────────────────────────────────────────────────────────────
@@ -380,6 +430,42 @@ fn run() -> Result<(), String> {
 
 fn ext(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// Would writing to `out` clobber `input`?
+///
+/// A plain `PathBuf` comparison is not enough, and the difference is
+/// destructive rather than cosmetic: Rust compares path components byte-wise
+/// and case-sensitively, while NTFS is case-insensitive. So `-o QUARRY.ply`
+/// against `quarry.ply`, or a relative `-o` against an absolute input, both
+/// slip past `==` and hand gsbox the same file as `-i` and `-o` — silently
+/// destroying the original.
+///
+/// The output usually does not exist yet, so canonicalise its *parent* and
+/// compare that plus the file name. Falls back to the literal comparison when
+/// a path cannot be resolved, which is no worse than before.
+fn same_file(input: &Path, out: &Path) -> bool {
+    let norm = |p: &Path| -> Option<(PathBuf, std::ffi::OsString)> {
+        let parent = match p.parent() {
+            Some(q) if !q.as_os_str().is_empty() => q,
+            _ => Path::new("."),
+        };
+        Some((
+            std::fs::canonicalize(parent).ok()?,
+            p.file_name()?.to_os_string(),
+        ))
+    };
+    match (norm(input), norm(out)) {
+        (Some((da, na)), Some((db, nb))) => {
+            let names_eq = if cfg!(windows) {
+                na.to_string_lossy().eq_ignore_ascii_case(&nb.to_string_lossy())
+            } else {
+                na == nb
+            };
+            da == db && names_eq
+        }
+        _ => input == out,
+    }
 }
 
 fn json_str(s: &str) -> String {

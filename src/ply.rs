@@ -77,7 +77,7 @@ pub struct Header {
 }
 
 impl Header {
-    fn find(&self, name: &str) -> Option<&Prop> {
+    pub fn find(&self, name: &str) -> Option<&Prop> {
         self.props.iter().find(|p| p.name == name)
     }
 
@@ -101,6 +101,9 @@ pub fn read_header(path: &Path) -> Result<Header, String> {
     let n = f.read(&mut buf).map_err(|e| e.to_string())?;
     buf.truncate(n);
 
+    if !buf.starts_with(b"ply") {
+        return Err(format!("{}: not a ply (missing magic)", path.display()));
+    }
     let end = find(&buf, b"end_header")
         .ok_or_else(|| format!("{}: not a ply (no end_header)", path.display()))?;
     // Past the token to the end of its line, so data_off lands on the payload
@@ -183,6 +186,9 @@ pub struct Cloud {
     pub sampled: usize,
     pub is_splat: bool,
     pub flat_frac: f64,
+    /// The payload ended before the header's vertex count. The estimate still
+    /// runs on what was readable, but the caller must say so.
+    pub truncated: bool,
 }
 
 /// SH degree-0 to linear colour. The 3DGS convention stores `f_dc = (rgb - 0.5)
@@ -215,6 +221,7 @@ pub fn sample(path: &Path, hdr: &Header, target: usize) -> Result<Cloud, String>
         sampled: 0,
         is_splat,
         flat_frac: 0.0,
+        truncated: false,
     };
 
     let mut buf = vec![0u8; hdr.rec];
@@ -222,7 +229,10 @@ pub fn sample(path: &Path, hdr: &Header, target: usize) -> Result<Cloud, String>
     let mut i = 0usize;
     while i < hdr.count {
         if r.read_exact(&mut buf).is_err() {
-            break; // truncated file: use what we have rather than failing late
+            // Truncated: estimate on what was readable rather than failing
+            // late, but record it so the caller can warn.
+            c.truncated = true;
+            break;
         }
         let (Some(x), Some(y), Some(z)) =
             (hdr.get(&buf, "x"), hdr.get(&buf, "y"), hdr.get(&buf, "z"))
@@ -313,6 +323,30 @@ pub fn sample(path: &Path, hdr: &Header, target: usize) -> Result<Cloud, String>
     // dropping them: they are real surface, just not 10^4 votes' worth.
     clamp_p95(&mut c.nw);
     Ok(c)
+}
+
+/// Read every vertex and return the named properties per row. Used by the
+/// self-test, whose fixture is three splats — not a bulk path.
+pub fn read_props(path: &Path, hdr: &Header, names: &[&str]) -> Result<Vec<Vec<f64>>, String> {
+    let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut r = BufReader::with_capacity(1 << 16, f);
+    r.seek(std::io::SeekFrom::Start(hdr.data_off))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let idx: Vec<&Prop> = names
+        .iter()
+        .map(|n| {
+            hdr.find(n)
+                .ok_or_else(|| format!("{}: no property `{n}`", path.display()))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut buf = vec![0u8; hdr.rec];
+    let mut out = Vec::with_capacity(hdr.count);
+    for _ in 0..hdr.count {
+        r.read_exact(&mut buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        out.push(idx.iter().map(|p| p.ty.read(&buf[p.off..])).collect());
+    }
+    Ok(out)
 }
 
 fn skip(r: &mut BufReader<File>, rec: usize, stride: usize) -> Result<(), String> {

@@ -73,11 +73,17 @@ pub fn run(gsbox: &str, args: &[String]) -> Result<String, String> {
 
 /// Locate gsbox: explicit flag, then env, then beside our own exe, then PATH.
 pub fn find(explicit: Option<&str>) -> Result<String, String> {
+    // An explicit --gsbox is an instruction, not a hint. Falling through to
+    // PATH after a typo would silently run a *different* gsbox than asked for.
+    if let Some(p) = explicit {
+        return if Command::new(p).arg("--version").output().is_ok() {
+            Ok(p.to_string())
+        } else {
+            Err(format!("--gsbox {p}: cannot run this binary"))
+        };
+    }
     let mut tried: Vec<String> = Vec::new();
     let mut candidates: Vec<String> = Vec::new();
-    if let Some(p) = explicit {
-        candidates.push(p.to_string());
-    }
     if let Ok(p) = std::env::var("VGROUND_GSBOX") {
         candidates.push(p);
     }
@@ -189,9 +195,34 @@ pub fn selftest(gsbox: &str) -> Result<String, String> {
     let dir = std::env::temp_dir();
     let src = dir.join(format!("vground_selftest_{}.ply", std::process::id()));
     let dst = dir.join(format!("vground_selftest_{}_out.ply", std::process::id()));
-    write_basis_ply(&src)?;
+    let cleanup = |a: &Path, b: &Path| {
+        let _ = std::fs::remove_file(a);
+        let _ = std::fs::remove_file(b);
+    };
+    write_fixture_ply(&src)?;
 
     let (ax, ay, az) = (30.0f64, 40.0f64, 50.0f64);
+    let sh: Vec<String> = (0..45).map(|i| format!("f_rest_{i}")).collect();
+    let props: Vec<&str> = ["f_dc_0", "f_dc_1", "f_dc_2", "scale_0", "scale_1", "scale_2"]
+        .into_iter()
+        .chain(sh.iter().map(String::as_str))
+        .collect();
+
+    let before = (|| {
+        let h = crate::ply::read_header(&src)?;
+        Ok::<_, String>((
+            crate::ply::sample(&src, &h, usize::MAX)?,
+            crate::ply::read_props(&src, &h, &props)?,
+        ))
+    })();
+    let (fin, pin) = match before {
+        Ok(v) => v,
+        Err(e) => {
+            cleanup(&src, &dst);
+            return Err(e);
+        }
+    };
+
     let r = run(
         gsbox,
         &[
@@ -200,6 +231,8 @@ pub fn selftest(gsbox: &str) -> Result<String, String> {
             src.to_string_lossy().into_owned(),
             "-o".into(),
             dst.to_string_lossy().into_owned(),
+            "-sh".into(),
+            "3".into(),
             "-rx".into(),
             ax.to_string(),
             "-ry".into(),
@@ -208,40 +241,114 @@ pub fn selftest(gsbox: &str) -> Result<String, String> {
             az.to_string(),
         ],
     );
-    let _ = std::fs::remove_file(&src);
-    r?;
-
-    let hdr = crate::ply::read_header(&dst)?;
-    let got = crate::ply::sample(&dst, &hdr, usize::MAX)?;
-    let _ = std::fs::remove_file(&dst);
-    if got.pos.len() != 3 {
-        return Err(format!("self-test expected 3 points back, got {}", got.pos.len()));
+    if let Err(e) = r {
+        cleanup(&src, &dst);
+        return Err(e);
     }
 
+    let after = (|| {
+        let h = crate::ply::read_header(&dst)?;
+        Ok::<_, String>((
+            crate::ply::sample(&dst, &h, usize::MAX)?,
+            crate::ply::read_props(&dst, &h, &props)?,
+        ))
+    })();
+    cleanup(&src, &dst);
+    let (fout, pout) = after?;
+
+    let n = fin.pos.len();
+    if fout.pos.len() != n || pout.len() != n {
+        return Err(format!(
+            "self-test expected {n} splats back, got {} / {}",
+            fout.pos.len(),
+            pout.len()
+        ));
+    }
     let expect = mul(rot_axis(2, az), mul(rot_axis(1, ay), rot_axis(0, ax)));
-    let basis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+
+    // ── Fact 2: the Euler composition order ──────────────────────────────────
     let mut worst: f64 = 0.0;
-    for (k, b) in basis.iter().enumerate() {
-        let e = apply_mat(expect, *b);
+    for k in 0..n {
+        let e = apply_mat(expect, fin.pos[k]);
         for j in 0..3 {
-            worst = worst.max((e[j] - got.pos[k][j]).abs());
+            worst = worst.max((e[j] - fout.pos[k][j]).abs());
         }
     }
     if worst > 1e-4 {
         return Err(format!(
-            "gsbox Euler convention CHANGED: expected R = Rz·Ry·Rx, max error {worst:.6}. \
-             ADR-0001 Fact 2 no longer holds for this gsbox build — do not trust output."
+            "gsbox Euler convention CHANGED: expected R = Rz·Ry·Rx, max position error \
+             {worst:.6}. ADR-0001 Fact 2 no longer holds for this build — do not trust output."
         ));
     }
-    // And that our decomposition inverts it.
+
+    // ── Fact 1a: per-splat quaternions rotate with the scene ─────────────────
+    // Compared as unsigned axes: a Gaussian is centrosymmetric, so its minor
+    // axis is a direction without a sign. Tolerance is 5°, well above the 1.67°
+    // worst case measured for gsbox's 8-bit quaternion requantisation.
+    let mut worst_n: f64 = 0.0;
+    for k in 0..n {
+        if fin.nw[k] <= 0.0 || fout.nw[k] <= 0.0 {
+            return Err("self-test fixture lost its usable normals".into());
+        }
+        let e = apply_mat(expect, fin.normal[k]);
+        let d = crate::estimate::dot(e, fout.normal[k]).abs().clamp(0.0, 1.0);
+        worst_n = worst_n.max(d.acos().to_degrees());
+    }
+    if worst_n > 5.0 {
+        return Err(format!(
+            "gsbox is NOT rotating splat quaternions correctly: minor axes are {worst_n:.2}° \
+             from where the rotation puts them. ADR-0001 Fact 1 no longer holds."
+        ));
+    }
+
+    // ── Fact 1b: SH bands 1-3 rotate; band 0, scale and opacity do not ───────
+    // Degree-0 SH and ellipsoid extents are rotation-invariant, so if `f_rest`
+    // comes back untouched, gsbox has stopped rotating spherical harmonics and
+    // view-dependent shading is now baked to the pre-rotation frame.
+    let (i_dc, i_sc, i_sh) = (0..3, 3..6, 6..51);
+    let mut sh_changed = 0usize;
+    let mut dc_drift: f64 = 0.0;
+    let mut sc_drift: f64 = 0.0;
+    for k in 0..n {
+        for j in i_sh.clone() {
+            if (pin[k][j] - pout[k][j]).abs() > 0.01 {
+                sh_changed += 1;
+            }
+        }
+        for j in i_dc.clone() {
+            dc_drift = dc_drift.max((pin[k][j] - pout[k][j]).abs());
+        }
+        for j in i_sc.clone() {
+            sc_drift = sc_drift.max((pin[k][j] - pout[k][j]).abs());
+        }
+    }
+    let sh_total = n * i_sh.len();
+    if sh_changed * 4 < sh_total {
+        return Err(format!(
+            "gsbox is NOT rotating spherical harmonics: only {sh_changed}/{sh_total} of the \
+             degree-1..3 coefficients moved under a {ax}/{ay}/{az}° rotation. ADR-0001 Fact 1 \
+             no longer holds — view-dependent shading would stay baked to the old frame."
+        ));
+    }
+    // 8-bit requantisation is expected (README "The cost of delegating"); a
+    // wholesale change of band 0 or of the extents would not be.
+    if dc_drift > 0.05 || sc_drift > 0.01 {
+        return Err(format!(
+            "gsbox altered rotation-invariant fields: f_dc drift {dc_drift:.4}, \
+             scale drift {sc_drift:.4}"
+        ));
+    }
+
+    // ── And that our decomposition inverts the composition ───────────────────
     let (dx, dy, dz) = euler_zyx(expect);
     let derr = (dx - ax).abs().max((dy - ay).abs()).max((dz - az).abs());
     if derr > 1e-6 {
         return Err(format!("euler_zyx round-trip error {derr:.9}"));
     }
     Ok(format!(
-        "gsbox composition R = Rz·Ry·Rx confirmed (max error {worst:.7}); \
-         decomposition round-trip {derr:.2e}"
+        "R = Rz·Ry·Rx confirmed (position error {worst:.7}); quaternions rotate \
+         (minor axis within {worst_n:.2}°); SH deg1-3 rotate ({sh_changed}/{sh_total} moved); \
+         f_dc/scale invariant; decomposition round-trip {derr:.2e}"
     ))
 }
 
@@ -264,11 +371,21 @@ fn mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     o
 }
 
-fn write_basis_ply(path: &Path) -> Result<(), String> {
+/// Three splats carrying everything the self-test needs to assert.
+///
+/// Deliberately NOT a bare basis of identity-rotation, isotropic, SH-free
+/// points: such a fixture cannot detect a gsbox that has stopped rotating
+/// quaternions or spherical harmonics, because there would be nothing to
+/// rotate. So each splat is anisotropic (a well-defined minor axis), carries a
+/// distinct non-identity orientation, and has non-zero SH out to degree 3.
+fn write_fixture_ply(path: &Path) -> Result<(), String> {
     let mut props: Vec<String> = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2"]
         .iter()
         .map(|s| s.to_string())
         .collect();
+    for i in 0..45 {
+        props.push(format!("f_rest_{i}"));
+    }
     props.push("opacity".into());
     for i in 0..3 {
         props.push(format!("scale_{i}"));
@@ -285,16 +402,36 @@ fn write_basis_ply(path: &Path) -> Result<(), String> {
     let mut bytes = out.into_bytes();
 
     let idx = |n: &str| props.iter().position(|p| p == n).unwrap();
-    for p in [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+    let pos = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    // Distinct, non-identity, roughly unit quaternions (w, x, y, z).
+    let quat = [
+        [0.5f32, 0.5, 0.5, 0.5],
+        [0.7, 0.1, 0.2, 0.68],
+        [0.3, -0.6, 0.5, 0.55],
+    ];
+    // Clearly flattened: minor/mid = 0.1, well inside the flatness cut, so the
+    // minor axis is a meaningful surface normal.
+    let scale = [0.01f64.ln(), 0.10f64.ln(), 0.20f64.ln()];
+
+    for k in 0..3 {
         let mut v = vec![0.0f32; props.len()];
-        v[0] = p[0];
-        v[1] = p[1];
-        v[2] = p[2];
+        v[0] = pos[k][0];
+        v[1] = pos[k][1];
+        v[2] = pos[k][2];
+        for c in 0..3 {
+            v[idx(&format!("f_dc_{c}"))] = [0.4f32, -0.3, 0.2][c];
+        }
+        for i in 0..45 {
+            v[idx(&format!("f_rest_{i}"))] =
+                (0.4 * ((i as f64) * 0.7 + (k as f64) * 1.3).sin()) as f32;
+        }
         v[idx("opacity")] = 5.0;
         for i in 0..3 {
-            v[idx(&format!("scale_{i}"))] = -3.0;
+            v[idx(&format!("scale_{i}"))] = scale[i] as f32;
         }
-        v[idx("rot_0")] = 1.0;
+        for i in 0..4 {
+            v[idx(&format!("rot_{i}"))] = quat[k][i];
+        }
         for f in v {
             bytes.extend_from_slice(&f.to_le_bytes());
         }

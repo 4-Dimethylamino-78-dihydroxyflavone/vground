@@ -172,8 +172,14 @@ fn from_colmap_bin(path: &Path) -> Result<Vec<[f64; 3]>, String> {
             i += 1; // NUL-terminated name
         }
         i += 1;
+        // Checked: the observation count comes from the file, so a corrupt
+        // value must surface as "truncated", not overflow the cursor.
         let np = rd_u64(&b, i)? as usize;
-        i += 8 + np * 24; // (x, y, point3D_id) per observation
+        i = np
+            .checked_mul(24)
+            .and_then(|n| n.checked_add(8))
+            .and_then(|n| i.checked_add(n))
+            .ok_or_else(bad)?;
         out.push(centre([v[0], v[1], v[2], v[3]], [v[4], v[5], v[6]]));
     }
     Ok(out)
