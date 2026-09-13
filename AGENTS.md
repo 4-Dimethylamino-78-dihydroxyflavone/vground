@@ -25,8 +25,8 @@ common integration mistake:
 
 | | what it is | how it fails |
 |---|---|---|
-| **Axis** | the line gravity lies along | Estimated well from geometry. Measured 0.026° on synthetic ground truth, within 1.1° on a real capture. |
-| **Sign** | which end of that line is up | **Unreliable without cameras.** On a real nadir survey it was right by a net vote of +0.012 out of ±1 — and re-running the same file at five different `--sample` sizes flipped it: **wrong at four of the five**, correct only at the default. |
+| **Axis** | the line gravity lies along | Estimated well from geometry on open and stepped scenes: 0.026° on synthetic ground truth, within 1.1° on a real quarry. **Ambiguous inside a box-shaped room**: floor/ceiling and each wall family polarise equally well, and on a 360° laundry-room walkthrough geometry alone picked a wall, 88.5° from the floor. Camera orientation (a walkthrough's poses) or `--up-hint` resolves it. |
+| **Sign** | which end of that line is up | **Unreliable without cameras.** On a real nadir survey it was right by a net vote of +0.012 out of ±1 — and re-running the same file at five different `--sample` sizes flipped it: **wrong at four of the five**, correct only at the default. With poses: camera height decides on a survey, camera orientation on a walkthrough. |
 
 The second is the dangerous one, because a wrong sign produces a *confident,
 plausible-looking, upside-down* model. Keep the distinction sharp in anything
@@ -41,23 +41,35 @@ Do you have the capture's camera poses?
 ├── Yes, and you are inside the reconstruction pipeline
 │     → use the pipeline's own pose-based estimator. It has four branches
 │       (nadir-grid, camera-right null space, two sign checks) and vground
-│       has none of them. Do not replace it with vground.
+│       has one of them. Do not replace it with vground.
 ├── Yes, but you only have a finished model file
-│     → vground --cameras <transforms.json | COLMAP sparse dir>
-│       Sign becomes one unambiguous measurement — BUT only when the
-│       cameras sit clearly outside the scene (>5% of scene extent along
-│       the axis). A walkthrough or mid-tunnel capture puts them inside,
-│       vground reports "indecisive, keeping the geometric vote", and
-│       sign.source stays "cues". Always read sign.source; never assume
-│       passing --cameras settled it.
+│     → vground <file>            poses beside it are found on their own:
+│                                 transforms.json, sparse/0, or a Spirula
+│                                 run's config.json, up to four folders up
+│       vground <file> --cameras <transforms.json | sparse dir | dataset dir>
+│       Then read the JSON; passing --cameras settles nothing by itself:
+│         cameras.frame_ok false → the poses do not describe this splat and
+│                                  were ignored; sign.source stays "cues"
+│         cameras.aerial true    → a survey: camera height decides the sign
+│                                  (sign.method "centres"); orientation is
+│                                  ignored. This is the v0.1 behaviour.
+│         prior.source "cameras" → a walkthrough: the camera-up mode is the
+│                                  prior, refined within 30° by the floor;
+│                                  sign.method "orientation"
+│         prior null, not aerial → orientation cluster too weak or the
+│                                  refinement hit its cone edge; cues only
 └── No poses at all
-      → vground, geometry only. The axis is trustworthy.
-        TREAT THE SIGN AS UNVERIFIED and say so.
+      → vground <file>, geometry only.
+        Outdoors / stepped: the axis is trustworthy; TREAT THE SIGN AS
+        UNVERIFIED and say so.
+        Indoors ("manhattan": true): the AXIS may be a wall. Look at the
+        model once, pass --up-hint <axis>, and sign.source becomes "hint".
 ```
 
-**vground is strictly less capable than the pose-based path on the same scene.**
-That is by construction — it is handed a finished model and throws the poses
-away. Never present it as an upgrade to `dvlt_postprocess.py`.
+**vground is still less capable than the pose-based path on a survey.** It now
+has one of that estimator's four ideas — photographer-up, taken as a mode and
+gated on a frame check — and none of the nadir-grid or camera-right machinery.
+Never present it as an upgrade to `dvlt_postprocess.py`.
 
 ---
 
@@ -79,10 +91,11 @@ Estimate first, write second. `--dry-run` costs ~1 s on a 1.24 GB file where the
 full run costs ~48 s, so there is no reason to skip it in an automated flow:
 
 ```powershell
-# Probe WITH the poses attached — sign.source can only ever read "cameras"
-# if --cameras was actually passed to the probe run.
+# Probe WITH the poses attached (named here, or discoverable beside $f).
 $d = (& $vground $f --cameras $poses --dry-run --emit-matrix 2>$null) | ConvertFrom-Json
-if ($d.sign.source -eq 'cameras' -and $d.margin -gt 0.15) { & $vground $f --cameras $poses }
+$ok = ($d.sign.source -eq 'cameras') -and $d.cameras.frame_ok -and
+      (($null -ne $d.prior) -or ($d.margin -gt 0.15))   # walkthrough: a prior; survey: margin
+if ($ok) { & $vground $f --cameras $poses --up-axis -y }  # -y if SuperSplat is the consumer
 else { Write-Warning "$f needs a human look" }
 ```
 
@@ -99,12 +112,18 @@ Parse `--emit-matrix`. Schema:
 {
   "input": "...", "output": "...",
   "up": [x, y, z],                     // sign already resolved — safe to use directly
-  "up_axis": "y", "angle_deg": 90.06,
+  "up_axis": "y"|"-y"|"z"|…, "angle_deg": 90.06,
   "rotation": [[…],[…],[…]],           // 3x3 row-major
   "euler_deg": { "rx":…, "ry":…, "rz":…, "order": "R = Rz*Ry*Rx" },
   "score":…, "runner_up":…, "margin":…, "horiz_frac":…,
-  "sign": { "source": "cues"|"cameras", "vote":…, "confidence":…,
-            "edge":…, "area":…, "horiz":…, "colour":…, "mass":… }
+  "candidates": [[x,y,z,score], …],    // distinct sweep maxima, best first (up to 3)
+  "manhattan": bool,                   // runner-up near-orthogonal and within 30% of the winner
+  "prior": null | { "source": "cameras"|"hint", "dir": [x,y,z], "refined_deg":…, "contrast":… },
+  "cameras": null | { "path": "...", "poses": n, "frame_ok": bool, "near":…, "baseline":…,
+                      "inside":…, "outside":…, "aerial": bool,
+                      "mode": null | { "dir": [x,y,z], "contrast":…, "mean_len":… } },
+  "sign": { "source": "cues"|"cameras"|"hint", "method": "cues"|"orientation"|"centres"|"hint",
+            "vote":…, "confidence":…, "edge":…, "area":…, "horiz":…, "colour":…, "mass":… }
 }
 ```
 
@@ -112,20 +131,24 @@ Parse `--emit-matrix`. Schema:
 
 | check | threshold | meaning if it fails |
 |---|---|---|
-| `sign.source` | `!= "cameras"` | The sign rests on five weak geometric cues. **This is the check that matters.** Find the poses, or flag for human review. |
-| `margin` | < 0.15 | A genuinely different axis explains the scene nearly as well. The axis itself is in doubt. |
+| `sign.source` | `== "cues"` | The sign rests on five weak geometric cues. **This is the check that matters.** Find the poses, give a hint, or flag for human review. |
+| `cameras.frame_ok` | `false` | Poses were found and **ignored**: they do not describe this splat. Everything camera-derived is absent. Find the matching model. |
+| `manhattan` with `prior == null` | `true` | The axis itself may be a wall. Do not ship; get poses or a hint. With a prior, the flag is informational. |
+| `prior.refined_deg` | > 20 | The floor was far from the prior — legal, but the camera was carried well off level or the hint was rough. Worth a look. |
+| `margin` | < 0.15 | A genuinely different axis explains the scene nearly as well. Outdoors the axis is in doubt; indoors this is the normal wall/floor competition and `prior` is what matters. |
 | `horiz_frac` | < 0.05 or > 0.95 | Degenerate scene — all-flat or all-vertical. The polarization objective has little to work with. |
 | stderr `usable normals` | < 15% | Too few splats are flat enough to carry a normal. Weakly supported. |
-| `sign.confidence` | < 0.35 | Cues disagreed. Only meaningful when `source` is `cues` — see below. |
+| `sign.confidence` | < 0.35 | Cues disagreed (source `cues`), or a weak orientation cluster (method `orientation`, where it is the contrast). |
 
-`sign.confidence` is **not a probability**. It is `min(2.5·|vote|, 1)`, so it
-saturates at 1.00 for any |vote| ≥ 0.4, and it is hard-set to 1.0 whenever
-cameras decided. Use it as a traffic light, and use `sign.source` as the real
+`sign.confidence` is **not a probability**. For cues it is `min(2.5·|vote|, 1)`,
+so it saturates at 1.00 for any |vote| ≥ 0.4; for `centres` and `hint` it is
+hard-set to 1.0; for `orientation` it is the camera-up cluster contrast. Use it
+as a traffic light, and use `sign.source` plus `cameras.frame_ok` as the real
 gate.
 
-`sign.vote` changes units with `sign.source`: a dimensionless cue score for
-`cues`, a camera/scene separation fraction for `cameras`. Only its sign is
-comparable across the two.
+`sign.vote` changes units with `sign.method`: a dimensionless cue score for
+`cues`, a camera/scene separation fraction for `centres`, the cluster contrast
+for `orientation`, `1` for `hint`. Only its sign is comparable across them.
 
 ### The round-trip check, and what it cannot tell you
 
@@ -157,6 +180,11 @@ or a human looking at the model.
 | observation | do this |
 |---|---|
 | `sign.source == "cues"` on a nadir aerial capture | **The known weak case.** The `edge` and `mass` cues assume terrestrial capture and invert on a 2.5-D height field with no sky. Find the poses. |
+| `"manhattan": true` and `"prior": null` | **The known interior case.** Geometry alone picked one of three orthogonal families and may have picked a wall — it did, by 88.5°, on a real 360° walkthrough. Get the poses beside the file, or look once and pass `--up-hint`. |
+| `cameras.frame_ok == false` | The sparse model is not in the splat's frame (re-run reconstruction, or a trainer that normalised without writing back). Nothing camera-derived was used. Do not "fix" it by passing the poses again. |
+| `the camera-up vectors do not agree on a direction` | A multi-camera rig with one lens mounted upside down, or a genuinely tumbling capture. No prior. `--up-hint`. |
+| `ran into the edge of its 30° cone` | No horizontal family near the prior; the camera was carried > ~30° off level or the hint was wrong. vground fell back to geometry alone — treat the output as unverified. |
+| Opens on its side or upside down in SuperSplat, but `up` looks right | Target axis, not estimate. SuperSplat reads ply as Y-down; use `--up-axis -y`. Do not "fix" it by rotating in the viewer — the file is what gets shared. |
 | Output is upside down | `--cameras` if poses exist; `--flip` if not. Do not "fix" it by rotating downstream — the file is wrong, not the viewer. |
 | `margin` < 0.15 | Scene lacks the horizontal/vertical contrast the objective reads. Common in vegetation, rubble, or object-centric scans. Verify against a second capture of the same site. |
 | `only N% of sampled splats are flat enough` | Under-trained or noisy splats. Rounder Gaussians carry no orientation. Treat the axis as a suggestion. |
@@ -210,8 +238,33 @@ descriptions.
   is accepted because gsbox reads *splat* glb; a triangle-mesh glb is rejected
   after conversion.
 
+- **Never claim geometry alone resolved an interior.** In a box-shaped room the
+  polarization objective cannot tell floor from wall; every tiebreak measured
+  on the laundry-room scan was within a few percent of a coin flip and none is
+  in the code. When `prior` is null and `manhattan` is true, the axis is a
+  guess with a 1-in-3 prior, and reports must say so.
+
+- **Camera orientation rests on a stated convention, not a detected one.**
+  COLMAP `images.*` is read as OpenCV, `transforms.json` as OpenGL. An
+  exporter that writes OpenCV poses into a `transforms.json` produces an
+  inverted answer with `sign.source == "cameras"`. The cue vote printed beside
+  the decision is the only tell in the log; a report that leans on
+  orientation from a `transforms.json` must name that assumption.
+
+- **The frame check is strong only with `points3D`.** A COLMAP model beside
+  the splat is verified by its own sparse points (86–98% land on a splat vs
+  11–33% random, measured). A bare `transforms.json` is verified only by a
+  loose box around the scene, which catches a scale or translation mismatch
+  and nothing subtler.
+
+- **`--up-axis -y` is a viewer fact, not a gravity fact.** It makes a ply load
+  floor-down in SuperSplat because that viewer reads ply as Y-down. Do not
+  describe such output as "Y-up", and do not assume other viewers agree — the
+  README lists which do.
+
 - **Determinism is real and worth claiming.** There is no RNG anywhere in the
-  estimator. Same input, same matrix, every time.
+  estimator, the mode search or the frame check (its random baseline is a
+  fixed-seed LCG). Same input, same matrix, every time.
 
 - **Do not report the axis vector from stderr as "up".** The `axis ±[...]` line
   is unsigned. The sweep searches the `+Z` hemisphere, so it is *normally*
@@ -231,6 +284,7 @@ Measured on the quarry capture: 4,992,606 splats, 1.24 GB ply.
 |---|---|---|
 | header + strided sample | ~1.1 s | 416,051 splats; dominated by I/O |
 | moment build + sweep | negligible | 21 accumulators, then O(1) per direction |
+| pose sidecar | +0.1–0.4 s | `images.bin` + `points3D`, one hash of the sample, 50k point tests, the mode search; measured on 1,680 and 1,453 poses |
 | gsbox write | ~47 s | the whole cost of a real run |
 | **full run** | **48.5 s** | |
 | `--dry-run` | **1.1 s** | |

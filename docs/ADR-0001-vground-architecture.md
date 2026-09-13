@@ -1,6 +1,6 @@
 # ADR-0001: vground — standalone gravity-alignment for 3D models and splats
 
-**Status:** Accepted — Option C, Y-up default, splats-first (2026-08-02)
+**Status:** Accepted — Option C, Y-up default, splats-first (2026-08-02); amended 2026-09-13 for v0.2.0 — camera orientations, walkthroughs, and the SuperSplat target (see the final section)
 **Date:** 2026-08-02
 **Deciders:** maintainer
 **Repo:** `C:\path\to\vground` (empty; greenfield, own git, no remote — same posture as vfold)
@@ -272,14 +272,20 @@ as the existing pipeline — which preserves existing yaw and is least-surprise.
 
 ## Interface
 
-As shipped in v0.1.0 (`--recenter` was in the original sketch and is **not**
+As shipped in v0.2.0 (`--recenter` was in the original sketch and is **not**
 implemented — it is deferred, see below):
 
 ```
-vground <input> [-o <output>] [--to <ext>] [--up-axis y|z] [--cameras <path>]
+vground <input> [-o <output>] [--to <ext>] [--up-axis x|y|z|-x|-y|-z]
+                [--cameras <path>] [--no-cameras] [--up-hint <axis|x,y,z>]
                 [--flip] [--dry-run] [--emit-matrix] [--sample <n>]
                 [--gsbox <path>] [--selftest]
 ```
+
+- **`--up-axis -y`** (v0.2.0) is the SuperSplat target: that viewer reads ply
+  as Y-down. The default stays `y`; see the 2026-09-13 amendment.
+- **Poses are auto-discovered** beside the input unless `--no-cameras`;
+  `--up-hint` supplies a rough up when there are none.
 
 - **Default output:** `[input_stem]_upright_vground.[same ext]`, per the contract.
 - **`-o` selects the format** when its extension names one and `--to` is absent;
@@ -348,6 +354,10 @@ vground <input> [-o <output>] [--to <ext>] [--up-axis y|z] [--cameras <path>]
         cleanly, which is the exact failure it was written to catch. The fixture
         now carries anisotropic scales, distinct non-identity orientations and
         non-zero SH to degree 3, and the test asserts Fact 1 as well as Fact 2.
+13. [x] v0.2.0 (2026-09-13): camera orientations as a mode prior with cone
+        refinement, the aerial gate, the frame check, pose auto-discovery,
+        `--up-hint`, signed `--up-axis`, Manhattan detection, and eleven unit
+        tests. See the amendment below.
 
 **Deferred to v1.1+:** triangle-mesh GLB (set the root node transform — lossless
 and instant on multi-GB files, versus baking every vertex), OBJ/LAZ, `--yaw manhattan`,
@@ -471,6 +481,12 @@ capture the cameras sit *inside* the scene, separation collapses below 5% of
 extent, and vground reports indecisive and keeps the geometric vote — the same
 failure mode `dvlt_postprocess.py` documents for tunnels.
 
+*Superseded 2026-09-13 (v0.2.0):* both paragraphs above. Orientations are now
+read, with the convention stated per format, and are the deciding input for a
+walkthrough; centres keep the survey case. And the 5% separation test turned
+out to "decide" on a walkthrough where it had no information — see the
+amendment at the end of this document.
+
 Geometry-only remains the default, because a splat handed to you by someone else
 rarely arrives with its poses.
 
@@ -563,3 +579,162 @@ sharpness) is structural and should dominate; cue 5 (scene mass) is known-bad on
 sky-heavy scenes. But the relative weight of cues 2–4 depends on what these
 scenes actually look like — a quarry highwall, a desert flat, an underground
 drive with no sky at all — and that is the user's call, not a defensible default.
+
+---
+
+## Amendment (2026-09-13, v0.2.0): 360° walkthroughs, and which way is up in a viewer
+
+**Status:** Accepted. Extends Option C. Nothing above is reversed except the
+"centres only" rule, which now applies to surveys alone.
+
+### Context
+
+Two handheld Insta360 X4 captures of a laundry room — two fisheye
+lenses, THIN_PRISM_FISHEYE, operator masked with SAM 3 — reconstructed and
+trained end-to-end by Spirula Studio, would not open upright in SuperSplat,
+and every share or annotation session started by wrestling the model round
+with a trackpad. Both were run through v0.1.0 with `--cameras sparse/0`:
+
+| capture | frames | v0.1 axis vs truth | v0.1 sign |
+|---|---|---|---|
+| `VID_20260912_210801_00_002` (walk, camera level) | 293 | 4.3° off | right, on a cue vote of 0.04 and a camera-height "confirmation" that carried no information (fact 4) |
+| `VID_20260912_235315_00_012` (scan, camera pointed into machine drums) | 1,453 | **44.8° off — a wall family** | moot |
+
+### What was measured
+
+1. **The splat is in the sparse model's frame.** Spirula normalises
+   nerfstudio-style (`orientation_method: up`, `center_method: poses`,
+   `auto_scale_poses`) and writes `sparse/0` back in that frame: the mean
+   camera-up is +Z to four decimals, the mean centre is the origin, the
+   largest |coordinate| is 1. 86% and 90% of `points3D` land within 1/400 of
+   the scene extent of a sampled splat, against 19% and 11% for uniform random
+   points (quarry: 98% vs 33%). Identity was the only candidate transform
+   that matched; re-deriving the nerfstudio or gsplat normalisations from the
+   poses scored at or below random.
+
+2. **The file's +Z is the *mean* camera-up, and on the scan that is 45° from
+   gravity.** Camera-up angle from +Z: median 9.6° on the walk, **59.6° on the
+   scan**, with 24% of frames beyond 90°. The *mode* of the same vectors — the
+   best-populated 15° cap on a 4096-direction sphere — sat 3.7° and 2.4° from
+   the floor normal. Frames that look level by eye (first and last of the
+   scan) agree with the mode to 15° and with +Z to 42–50°. The trainer's
+   orientation is a statistic of how the camera was waved, not of gravity.
+
+3. **Geometry alone cannot tell floor from wall in a box room.** The sweep's
+   three distinct maxima on the scan were `[+0.08, −0.70, +0.71]` (0.1222),
+   `[+0.03, +0.73, +0.68]` (0.1135) and `[−0.99, −0.07, +0.09]` (0.1123):
+   mutually orthogonal, the room's own frame, with the machine-lined wall
+   winning on splat area. The objective is symmetric between families by
+   construction. Every interior tiebreak tried came out marginal or backwards
+   on the scan:
+
+   | cue | floor family | wall family | decisive? |
+   |---|---|---|---|
+   | robust extent along the axis (rooms are wider than tall) | 0.669 | 0.690 | 3% — no |
+   | tail-lightness (openings leak content sideways, never up or down) | 1.18 | 1.15 | backwards |
+   | mass below the midpoint (objects rest on the floor) | 0.41 | 0.09 and 0.53 (the two walls) | contradictory |
+   | brightness top vs bottom (ceilings are bright) | bottom brighter | — | backwards (night window) |
+   | flat-splat weight in the extreme layers | 0.51 | 0.55 | no |
+
+   None is in the code. The honest product is a detector: when the runner-up
+   is near-orthogonal and within 30% of the winner, say so.
+
+4. **Camera height is not a walkthrough sign cue.** v0.1 called the walk's sign
+   "decisive" because the camera median sat 33% of the scene span above the
+   scene median. A floor carries more splats than a ceiling, so the scene
+   median sits below eye level in every room, whichever way is up. The test
+   agreed with the truth by accident.
+
+5. **SuperSplat reads a ply as Y-down.** `@playcanvas/splat-transform` labels
+   ply, splat, ksplat, spz and sog data `Transform.PLY = fromEulers(0, 0, 180)`,
+   and SuperSplat's serialiser undoes `(0, 0, −180)` on export. Confirmed in
+   the live editor (v3.1.2) with a synthetic ply whose red tip pointed to −Y:
+   it rendered tip-up. v0.1's `y` default — correct for glTF and dvlt — is
+   therefore upside down there, and Spirula's native Z-up is on its side.
+
+### Decision
+
+- **Read camera orientations, per format, with the convention stated.**
+  COLMAP `images.*` → OpenCV, camera-up = −(row 1 of R). `transforms.json` →
+  OpenGL, camera-up = column 1 of c2w. The v0.1 objection — conventions can
+  invert the answer — is met by naming them, not by refusing; `--flip` and the
+  cue vote printed beside every decision cover an exporter that lies.
+- **The prior is the spherical mode of the camera-ups**, never the mean:
+  4096-direction Fibonacci sphere, 15° cap, three mean-shift steps. It is
+  accepted only when one-sided (contrast `(with − against)/(with + against)`
+  ≥ 0.3 over 30° caps, and at least 5% of frames in the cluster). A two-lens
+  rig with one lens mounted upside down gives contrast ≈ 0 and is refused
+  with a warning; the Insta360's two lenses agreed to 1.1° and 3.8°.
+- **The prior is refined, never trusted.** The polarization sweep is re-run in
+  a 30° cone (2048 directions, then five refinement rounds), starting from the
+  prior so the result is never worse than it. A maximum on the cone's edge
+  (beyond 27°) means no horizontal family lies near the prior; vground falls
+  back to the unconstrained axis with a warning.
+- **Aerial gate.** More than 80% of camera centres outside the scene's 2nd–98th
+  height percentiles along the geometric axis means a survey: orientation is
+  ignored and camera height decides the sign, as in v0.1. Inside that range,
+  height is printed and never decides.
+- **Frame check before anything camera-derived is used.** With `points3D`: at
+  least 40% of points within extent/400 of a splat and at least 1.5× the
+  random baseline. Without them (a bare `transforms.json`): 80% of centres
+  inside the splat's robust box widened by five extents each way — weak, and
+  documented as such.
+- **Auto-discovery.** Poses are looked for up to four directories above the
+  input: a Spirula `config.json` (its `"data"` → `sparse/0`), a
+  `transforms.json`, a `sparse/` or `colmap/sparse/` tree. `--no-cameras`
+  disables it; `--cameras` also accepts a whole dataset directory.
+- **`--up-hint`** feeds the same cone refinement from a human-supplied
+  direction and outranks the camera prior.
+- **`--up-axis` accepts signed axes**; `-y` is the SuperSplat target. The
+  default stays `y` because dvlt depends on it.
+- **Manhattan detection** is reported (`note` line, `"manhattan": true`),
+  never acted on.
+
+### Rejected
+
+- *Any interior tiebreak* — within 3% on the one capture that needed it (the
+  table above); shipping one would ship a coin flip behind a confident log line.
+- *Signed normals from the SH degree-1 dipole* (the side a surface was seen
+  from). Symmetric for a closed room — walls face inward exactly as the floor
+  faces up and the ceiling down — so it cannot pick the floor either. It would
+  give an *outdoor* sign cue stronger than any of the five in `resolve_sign`;
+  noted for a later version.
+- *Trajectory-plane normal* (smallest PCA axis of the centres). 6.3° from the
+  floor on the walk, 25° off on the scan because a corridor trajectory is a
+  line, not a plane. Redundant with the mode where it works.
+- *Re-deriving the trainer's normalisation to carry foreign-frame poses into
+  the splat's frame.* Brittle across trainers and versions; the frame check
+  plus a clear refusal is the honest alternative.
+
+### Validation (v0.2.0)
+
+| run | result |
+|---|---|
+| `VID_..._002`, `vground splat.ply --up-axis -y`, poses auto-found | mode contrast 1.00; refined 2.8°; unconstrained best 0.0° away; written in 8 s; the floor family in the output lies 0.46° from −Y; a geometry-only re-run of the output with `--up-hint -y` lands 0.3° from it |
+| `VID_..._012`, same | mode contrast 0.61 (23% of frames within 30°, 5% opposed); mean-of-ups 50.5° from the mode; refined 4.6°; unconstrained best 88.5° away and flagged as a different family; written in 28 s; floor family in the output 0.46° from −Y; density side-views show the machines standing on the floor under the ceiling |
+| quarry via Spirula `config.json` → `sparse/0` | frame 98% vs 33%; 100% of centres outside the height range → aerial; mode refused (contrast 0.10; the two flight strips' ups 179.9° apart); height decides; axis, sign and Euler angles identical to v0.1 to the last printed digit |
+| quarry via `--cameras transforms.json` | same answer, through the loose box check |
+| quarry `--no-cameras` | v0.1 geometry-only behaviour, unchanged |
+| SuperSplat editor, synthetic arrow ply with its tip at −Y | tip-up |
+| `cargo test` | 11 unit tests: COLMAP pose convention, mode vs mean, inverted-lens contrast, frame check accept/reject, aerial gate, cone refinement keeping the prior's family when walls outweigh the floor, cone-edge detection, signed result, axis/hint parsing |
+
+The sidecar's cost on the 2.96M-splat scan — `images.bin`, 508k `points3D`,
+hashing the sample, testing 50k points, the mode search over 1,453 poses — is
+under a second, inside the disk-cache noise of a 735 MB read.
+
+### Consequences
+
+- vground now holds one of the four pose-based ideas it used to lack
+  (photographer-up, as a gated mode). It remains less capable than
+  `dvlt_postprocess.py` on a nadir survey and must still not replace it inside
+  the pipeline.
+- The convention assumption for `transforms.json` is the one soft spot: an
+  OpenCV-convention file reads inverted with `sign.source == "cameras"`. The
+  cue vote is the only tell. Cross-checking orientation against the height
+  test when both are decisive is the candidate fix for v0.3.
+- Plain point clouds remain out of scope, but the mode prior would orient one
+  with no normals at all, which makes a native point-cloud path (rotate `xyz`
+  and `nx/ny/nz`, no SH) cheap now. Deferred until someone needs it.
+- SPZ handling in SuperSplat is contested upstream (playcanvas/supersplat#914);
+  `-y` is verified for ply and should be re-checked before relying on it for
+  `--to spz`.

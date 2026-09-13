@@ -17,6 +17,16 @@
 //! This beats fitting a dominant plane on the scenes that actually matter here:
 //! a quarry is a *stepped* pit, where RANSAC locks onto whichever bench happens
 //! to be largest, but where vertical highwalls are abundant.
+//!
+//! **Where it is blind.** The objective is symmetric between surface families:
+//! it rewards whichever family separates most cleanly from the rest, and a
+//! box-shaped interior has three of them — floor/ceiling and two wall
+//! families — each as clean as the others. Whichever carries the most splat
+//! area wins, and on the Insta360 laundry room that was a wall (ADR-0001,
+//! 2026-09-13). `gravity_axis_near` exists for that case: given a rough prior
+//! from outside the geometry (camera orientations, or a human), it searches
+//! only the cone around it, where the local maximum is the family the prior
+//! meant.
 
 /// `Var[(n·u)²] = E[(n·u)⁴] − E[(n·u)²]²`, and both moments are polynomial in
 /// `u`. Accumulating the degree-2 and degree-4 moment tensors once — 6 and 15
@@ -107,58 +117,157 @@ pub struct Axis {
     /// Weighted fraction of normals within ~30° of the chosen axis, i.e. the
     /// share of surface that is horizontal under this hypothesis.
     pub horiz_frac: f64,
+    /// Distinct coarse-grid maxima, pairwise more than 20° apart, best first,
+    /// with their scores. `candidates[0]` is the unrefined winner and
+    /// `candidates[1].1` is `runner_up`.
+    pub candidates: Vec<([f64; 3], f64)>,
+    /// The runner-up is near-orthogonal to the winner and scores within 30% of
+    /// it: two surface families compete, floor/ceiling against a wall family.
+    /// Geometry alone cannot say which is which.
+    pub manhattan: bool,
 }
 
 const COARSE: usize = 4096;
 const REFINE: usize = 256;
+const NEAR: usize = 2048;
 
 pub fn gravity_axis(normal: &[[f64; 3]], nw: &[f64]) -> Result<Axis, String> {
     let m = Moments::build(normal, nw);
     if m.w <= 0.0 {
-        return Err("no usable splat normals: every Gaussian was too round, \
-                    too transparent, or degenerate"
-            .into());
+        return Err(no_normals());
     }
 
     // The objective is even in u, so a hemisphere covers the whole space.
     let coarse = fib_cap([0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2, COARSE);
-    let mut best = coarse[0];
-    let mut best_s = f64::NEG_INFINITY;
-    for &u in &coarse {
-        let s = m.score(u);
-        if s > best_s {
-            best_s = s;
-            best = u;
+    let scores: Vec<f64> = coarse.iter().map(|u| m.score(*u)).collect();
+    let mut order: Vec<usize> = (0..coarse.len()).collect();
+    order.sort_by(|a, b| {
+        scores[*b].partial_cmp(&scores[*a]).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Distinct maxima: the best direction, then the best at least 20° from
+    // it, then the best at least 20° from both. The honest question behind
+    // the runner-up is whether a *different* axis explains the scene nearly
+    // as well, not whether a neighbouring direction does.
+    let cos20 = (20f64).to_radians().cos();
+    let mut candidates: Vec<([f64; 3], f64)> = Vec::new();
+    for &i in &order {
+        if candidates.iter().all(|(c, _)| dot(*c, coarse[i]).abs() < cos20) {
+            candidates.push((coarse[i], scores[i]));
+            if candidates.len() == 3 {
+                break;
+            }
         }
     }
-    let coarse_score = best_s;
-    // Runner-up before refinement: the honest question is whether a *different*
-    // axis explains the scene nearly as well, not whether a neighbouring
-    // direction does.
-    let cos20 = (20f64).to_radians().cos();
-    let runner_up = coarse
-        .iter()
-        .filter(|u| dot(**u, best).abs() < cos20)
-        .map(|u| m.score(*u))
-        .fold(f64::NEG_INFINITY, f64::max);
+    let (mut best, coarse_score) = candidates[0];
+    let mut best_s = coarse_score;
+    let runner_up = candidates.get(1).map(|c| c.1).unwrap_or(f64::NEG_INFINITY);
+    let manhattan = candidates
+        .get(1)
+        .map(|(d, s)| {
+            let a = dot(best, *d).abs().clamp(0.0, 1.0).acos().to_degrees();
+            *s >= 0.7 * coarse_score && (70.0..=110.0).contains(&a)
+        })
+        .unwrap_or(false);
 
     // Shrink a cap around the winner. Deterministic by construction — no RNG
     // anywhere, unlike the seeded RANSAC this replaces. Five rounds rather than
     // three because each direction costs O(1) against the prebuilt moments:
     // the coarse grid resolves to ~2.8°, and every round divides that by four,
     // so the extra two rounds buy ~0.01° for ~512 arithmetic evaluations.
-    let mut cap = std::f64::consts::PI / (COARSE as f64).sqrt();
+    refine(&m, &mut best, &mut best_s, std::f64::consts::PI / (COARSE as f64).sqrt());
+
+    Ok(Axis {
+        up: best,
+        score: best_s,
+        coarse_score,
+        runner_up,
+        horiz_frac: horiz_fraction(normal, nw, best),
+        candidates,
+        manhattan,
+    })
+}
+
+pub struct NearAxis {
+    /// The refined axis, signed to agree with the prior.
+    pub up: [f64; 3],
+    pub score: f64,
+    /// How far the refinement moved from the prior.
+    pub angle_deg: f64,
+    /// The maximum sits on the edge of the cone: the geometry's preferred
+    /// axis lies outside it, so the prior and the scene disagree.
+    pub at_boundary: bool,
+    pub horiz_frac: f64,
+    pub score_at_prior: f64,
+}
+
+/// The polarization maximum within `cap_deg` of a prior direction.
+///
+/// A prior from camera orientations or a human is only roughly right — a
+/// selfie stick is rarely vertical, a hint is an eyeballed axis — and the
+/// floor and wall normals in the splat know gravity to a fraction of a degree.
+/// This keeps the prior's *choice of family* and takes the geometry's
+/// *precision*. Starting from the prior itself guarantees the result is never
+/// worse than the prior.
+pub fn gravity_axis_near(
+    normal: &[[f64; 3]],
+    nw: &[f64],
+    prior: [f64; 3],
+    cap_deg: f64,
+) -> Result<NearAxis, String> {
+    let m = Moments::build(normal, nw);
+    if m.w <= 0.0 {
+        return Err(no_normals());
+    }
+    let prior = norm(prior);
+    let cap = cap_deg.to_radians();
+    let score_at_prior = m.score(prior);
+    let mut best = prior;
+    let mut best_s = score_at_prior;
+    for u in fib_cap(prior, cap, NEAR) {
+        let s = m.score(u);
+        if s > best_s {
+            best_s = s;
+            best = u;
+        }
+    }
+    // NEAR points over a cap of solid angle ≈ π·cap² are ~cap·√(π/NEAR) apart;
+    // start the refinement at twice that.
+    refine(&m, &mut best, &mut best_s, 2.0 * cap * (std::f64::consts::PI / NEAR as f64).sqrt());
+    if dot(best, prior) < 0.0 {
+        best = [-best[0], -best[1], -best[2]];
+    }
+    let angle_deg = dot(best, prior).clamp(-1.0, 1.0).acos().to_degrees();
+    Ok(NearAxis {
+        up: best,
+        score: best_s,
+        angle_deg,
+        at_boundary: angle_deg > 0.9 * cap_deg,
+        horiz_frac: horiz_fraction(normal, nw, best),
+        score_at_prior,
+    })
+}
+
+fn refine(m: &Moments, best: &mut [f64; 3], best_s: &mut f64, mut cap: f64) {
     for _ in 0..5 {
-        for u in fib_cap(best, cap, REFINE) {
+        for u in fib_cap(*best, cap, REFINE) {
             let s = m.score(u);
-            if s > best_s {
-                best_s = s;
-                best = u;
+            if s > *best_s {
+                *best_s = s;
+                *best = u;
             }
         }
         cap /= 4.0;
     }
+}
 
+fn no_normals() -> String {
+    "no usable splat normals: every Gaussian was too round, too transparent, or degenerate".into()
+}
+
+/// Weighted share of normals within 30° of `axis`: the surface that is
+/// horizontal if `axis` is up.
+pub fn horiz_fraction(normal: &[[f64; 3]], nw: &[f64], axis: [f64; 3]) -> f64 {
     let cos30 = (30f64).to_radians().cos();
     let (mut hw, mut tw) = (0.0, 0.0);
     for (n, &w) in normal.iter().zip(nw) {
@@ -166,23 +275,21 @@ pub fn gravity_axis(normal: &[[f64; 3]], nw: &[f64]) -> Result<Axis, String> {
             continue;
         }
         tw += w;
-        if dot(*n, best).abs() > cos30 {
+        if dot(*n, axis).abs() > cos30 {
             hw += w;
         }
     }
-
-    Ok(Axis {
-        up: best,
-        score: best_s,
-        coarse_score,
-        runner_up,
-        horiz_frac: if tw > 0.0 { hw / tw } else { 0.0 },
-    })
+    if tw > 0.0 {
+        hw / tw
+    } else {
+        0.0
+    }
 }
 
 /// Deterministic near-uniform points inside a spherical cap of half-angle
-/// `cap` around `axis`. With `cap = pi/2` this is a Fibonacci hemisphere.
-fn fib_cap(axis: [f64; 3], cap: f64, n: usize) -> Vec<[f64; 3]> {
+/// `cap` around `axis`. With `cap = pi/2` this is a Fibonacci hemisphere, with
+/// `cap = pi` the whole sphere.
+pub fn fib_cap(axis: [f64; 3], cap: f64, n: usize) -> Vec<[f64; 3]> {
     let (e1, e2) = basis(axis);
     let ga = std::f64::consts::PI * (3.0 - 5f64.sqrt()); // golden angle
     let zmin = cap.cos();
@@ -375,4 +482,82 @@ pub fn resolve_sign(c: &SignCues) -> (f64, f64) {
     let total: f64 = w.iter().map(|(_, k)| k).sum();
     let vote: f64 = w.iter().map(|(v, k)| v * k).sum::<f64>() / total;
     (vote, (vote.abs() * 2.5).min(1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `n` unsigned normals jittered ±~6° around `dir`, deterministic.
+    fn family(dir: [f64; 3], n: usize, out_n: &mut Vec<[f64; 3]>, out_w: &mut Vec<f64>) {
+        let (e1, e2) = basis(dir);
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0 ^ (n as u64);
+        let mut unif = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        };
+        for i in 0..n {
+            let (a, b) = (unif() * 0.2, unif() * 0.2);
+            let v = norm([
+                dir[0] + a * e1[0] + b * e2[0],
+                dir[1] + a * e1[1] + b * e2[1],
+                dir[2] + a * e1[2] + b * e2[2],
+            ]);
+            out_n.push(if i % 2 == 0 { v } else { [-v[0], -v[1], -v[2]] });
+            out_w.push(1.0);
+        }
+    }
+
+    #[test]
+    fn near_sweep_keeps_the_priors_family_when_walls_outweigh_the_floor() {
+        // A box room whose walls carry more splat area than its floor and
+        // ceiling: the unconstrained sweep prefers a wall, the constrained
+        // sweep around a slightly wrong floor prior finds the floor.
+        let mut n = Vec::new();
+        let mut w = Vec::new();
+        family([1.0, 0.0, 0.0], 4000, &mut n, &mut w);
+        family([0.0, 1.0, 0.0], 4000, &mut n, &mut w);
+        family([0.0, 0.0, 1.0], 2500, &mut n, &mut w);
+
+        let g = gravity_axis(&n, &w).unwrap();
+        assert!(g.manhattan, "candidates {:?}", g.candidates);
+        assert!(g.up[2].abs() < 0.5, "unconstrained sweep should pick a wall here: {:?}", g.up);
+
+        let prior = norm([0.1, -0.15, 1.0]); // ~10° off the floor normal
+        let near = gravity_axis_near(&n, &w, prior, 30.0).unwrap();
+        assert!(near.up[2] > 0.995, "{:?}", near.up);
+        assert!(!near.at_boundary, "moved {:.1}°", near.angle_deg);
+        assert!(near.score > near.score_at_prior);
+        assert!(near.horiz_frac > 0.2);
+    }
+
+    #[test]
+    fn near_sweep_reports_a_prior_with_no_family_near_it() {
+        let mut n = Vec::new();
+        let mut w = Vec::new();
+        family([1.0, 0.0, 0.0], 3000, &mut n, &mut w);
+        family([0.0, 1.0, 0.0], 3000, &mut n, &mut w);
+        family([0.0, 0.0, 1.0], 3000, &mut n, &mut w);
+        // Pointed between two walls, 60°+ from every family: the cone's
+        // maximum is on its edge, and the caller must not trust it.
+        let prior = norm([1.0, 1.0, 0.6]);
+        let near = gravity_axis_near(&n, &w, prior, 30.0).unwrap();
+        assert!(near.at_boundary, "moved only {:.1}°", near.angle_deg);
+    }
+
+    #[test]
+    fn near_sweep_result_is_signed_like_the_prior() {
+        // Three families again: a lone family has no polarisation contrast
+        // (every normal scores the same), so its objective is jitter-driven
+        // and peaks 45° away — that is the single-plane degeneracy, not a
+        // sign question.
+        let mut n = Vec::new();
+        let mut w = Vec::new();
+        family([1.0, 0.0, 0.0], 2000, &mut n, &mut w);
+        family([0.0, 1.0, 0.0], 2000, &mut n, &mut w);
+        family([0.0, 0.0, 1.0], 2000, &mut n, &mut w);
+        let near = gravity_axis_near(&n, &w, [0.05, 0.0, -1.0], 30.0).unwrap();
+        assert!(near.up[2] < -0.99, "{:?}", near.up);
+        assert!(!near.at_boundary);
+    }
 }

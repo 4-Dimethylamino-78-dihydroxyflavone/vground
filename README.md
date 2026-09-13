@@ -8,6 +8,8 @@ imports it, and deleting the binary leaves the rest of the pipeline unchanged.
 **Zero dependencies** — no Python, no torch, no linear-algebra crate.
 
 ```
+vground splat.ply                          # poses found beside it when they exist
+vground splat.ply --up-axis -y             # for SuperSplat, which reads ply as Y-down
 vground splat.ply --cameras transforms.json
 ```
 
@@ -28,9 +30,14 @@ The rest of this file is *why* the internals are the way they are.
 splat.ply ──▶ strided sample ──▶ splat frames ──▶ polarization sweep ──▶ up axis
               (416k of 4.99M)    (minor axis      (quartic moments,        │
                                   = normal)        4096 + 5 refinements)   │
-                                                                           ▼
-  _upright_vground.ply ◀── gsbox -rx -ry -rz ◀── Euler ◀───────────── sign vote
-                            (R = Rz·Ry·Rx)      decompose      (5 cues, or --cameras)
+                                                         ▲                 │
+poses beside it ──▶ camera-up mode ──▶ 30° cone around it┘                 ▼
+(auto-found, --cameras,      (walkthroughs; surveys use                sign
+ or --up-hint)                camera height instead)          (prior, or camera
+                                                               height, or 5 cues)
+                                                                           │
+  _upright_vground.ply ◀── gsbox -rx -ry -rz ◀── Euler ◀───────────────────┘
+                            (R = Rz·Ry·Rx)      decompose
 ```
 
 **vground writes no model files.** Applying a rotation to a splat correctly
@@ -77,13 +84,23 @@ Yaw is left exactly as the author left it. Metric scale is out of scope.
   estimated up to the target axis. It fixes what gravity determines and changes
   nothing else, so a scene's existing yaw survives untouched.
 
-- **Camera centres, never camera orientations.** `--cameras` settles the up/down
-  sign by asking whether the camera centres sit above the scene. That question
-  needs no convention knowledge. Camera *orientation* does: COLMAP/OpenCV look
-  down `+Z`, nerfstudio/OpenGL down `−Z`, and reading it backwards inverts the
-  answer. During validation the mean optical axis read `[-0.003, +0.002, +1.000]`
-  and was genuinely uninterpretable without knowing which tool wrote the file.
-  A camera centre is just a world coordinate.
+- **Camera height for surveys, camera orientation for walkthroughs.** When the
+  camera centres sit outside the scene's height range — a drone over a pit —
+  "are the cameras above the scene?" settles the sign, and needs no convention
+  knowledge: a centre is just a world coordinate. When they sit *inside* it —
+  anyone walking through a building with a 360° camera — height says nothing,
+  and the way the camera was *held* says everything: the direction its up
+  pointed most often is gravity to within a few degrees, sign included. v0.1
+  refused to read orientations because they are convention-bound. v0.2 reads
+  them and states the convention per format instead of guessing (COLMAP is
+  OpenCV, `transforms.json` is OpenGL); see below for what that costs.
+
+- **Where the polarization is blind: a box room.** The objective is symmetric
+  between surface families. It rewards whichever family separates most cleanly
+  from the rest, and a room has three — floor/ceiling and two wall families —
+  each as clean as the others. Whichever carries the most splat area wins, and
+  in a laundry room lined with machines that was a **wall**. vground now detects
+  the competition and says so; the poses, or a one-line `--up-hint`, resolve it.
 
 ## What was measured about gsbox, rather than assumed
 
@@ -205,12 +222,15 @@ Three consequences, all live:
 
 - **`--cameras` exists because of this, and it works.** One unambiguous test
   replaces five ambiguous ones, and it returned the correct sign at every sample
-  size above. Use it whenever the poses exist. It is not unconditional, though:
-  it only decides when the camera-centre median is separated from the scene
-  median by more than 5% of scene extent. A walkthrough or a mid-tunnel capture
-  puts the cameras *inside* the scene, and vground then reports `indecisive,
-  keeping the geometric vote` rather than guessing — the same failure mode the
-  pipeline's pose-based estimator documents for tunnels.
+  size above. Use it whenever the poses exist. Camera *height* only decides
+  when the cameras are clearly outside the scene, though — v0.2 requires more
+  than 80% of the centres to sit beyond the scene's 2nd–98th height percentiles
+  before it calls a capture aerial. v0.1's looser test (a 5% separation of
+  medians) "decisively confirmed" the sign on an indoor walkthrough where it
+  had no information at all: a floor carries more splats than a ceiling, so
+  the scene median sits below eye level in every room, whichever way is up.
+  Inside the scene, camera *orientation* takes over; see the walkthrough
+  section below.
 - **`resolve_sign()` combines the cues with placeholder weights.** A known gap,
   marked in the source — but the table above says the problem is the cue *set*,
   not the weights.
@@ -222,12 +242,94 @@ Because the sign is one bit and a wrong answer is obvious at a glance, the desig
 target is cheap recovery rather than perfection: the vote breakdown is always
 printed, `--dry-run` reports without writing, and `--flip` is a one-flag re-run.
 
+## Walkthroughs and interiors: indoors, the axis is the hard part
+
+Two Insta360 X4 captures of the same laundry room — two fisheye lenses,
+operator masked out, trained end-to-end by Spirula Studio — showed where the
+geometry-only estimator breaks, and it is not the sign:
+
+| capture | geometry alone | true up | verdict |
+|---|---|---|---|
+| 293 frames, camera held level | 4.8° from the floor normal, margin 7% | floor | right, by 7% |
+| 1,453 frames, camera pointed into machine drums | a wall normal, margin 7% | 88.5° away | **wrong by 90°** |
+
+Every interior cue tried as a tiebreak — the room being wider than tall, mass
+resting on the floor, floors darker than ceilings, openings letting content
+leak sideways but never up or down — came out within a few percent of a coin
+flip on the second capture, so none of them is in the code. A box room is
+genuinely ambiguous from its geometry. vground now says so instead of guessing:
+when the runner-up axis is near-orthogonal and within 30% of the winner, it
+prints the competing family and warns that the winner may be a wall.
+
+What breaks the tie is how the camera was held. A walkthrough's poses carry an
+up vector per frame, and the direction it pointed most often is gravity:
+
+- **The mode, not the mean.** The trainer orients its world by the *mean*
+  camera-up. On the drum-scanning capture the mean sat **45° from gravity** —
+  most frames were pitched into a machine — while the mode of the same vectors
+  stayed within 2.4° of it. That 45° is why the file opened tilted in every
+  viewer, and why swapping Y and Z never fixed it.
+- **A prior, refined — never the answer.** A selfie stick is rarely vertical.
+  vground re-runs the polarization sweep inside a 30° cone around the mode,
+  where the local maximum is the family the prior meant, and takes the floor's
+  precision: 2.8° and 4.6° of correction on the two captures. A maximum sitting
+  on the cone's edge means there is no floor near the prior, and vground falls
+  back to the unconstrained axis with a warning rather than trusting either.
+- **Found without being asked.** Poses are looked for beside the input — a
+  `transforms.json`, a COLMAP `sparse/0`, or a Spirula run's `config.json` —
+  up to four directories up, so the command stays `vground splat.ply`.
+  `--no-cameras` turns it off; `--cameras` names them, and now accepts a whole
+  dataset directory.
+- **Checked before believed.** A trainer that normalises its world without
+  writing the model back leaves `sparse/0` in a foreign frame, and every
+  camera-derived answer would then be silently wrong. The reconstruction's own
+  `points3D` are the witness: in a shared frame 86–98% of them land within
+  1/400 of the scene's extent of a splat, against 11–33% for random points.
+  Poses that fail the check are reported and ignored.
+- **`--up-hint` for a splat that arrived alone.** An eyeballed axis (`z`, `-y`,
+  or `0.03,0.73,0.68`) gets the same 30° refinement. One look in a viewer is
+  enough, and it beats the camera prior when both exist.
+
+The convention cost, stated plainly: COLMAP `images.*` is OpenCV, so camera-up
+is −(row 1) of the stored world→camera rotation; `transforms.json` is OpenGL,
+so camera-up is column 1 of the camera-to-world matrix. A `transforms.json`
+written in OpenCV convention (some exporters do that) reads inverted. The cue
+vote printed beside the answer is the tell, and `--flip` is the recovery.
+
+None of this touches the aerial case. When the camera centres sit outside the
+scene's height range — 100% of them on the quarry survey — the capture is not
+a walkthrough, the way the camera was held says nothing about gravity, and
+camera *height* decides the sign as in v0.1. The quarry reproduces the v0.1 answer
+to the last printed digit, through `sparse/0` and through `transforms.json`.
+
+## Which way is up, in the viewer you are about to open
+
+`--up-axis y`, the default, is right for glTF, three.js and the dvlt pipeline.
+It is **upside down in SuperSplat**, and that is not a SuperSplat bug. Its
+loader (`@playcanvas/splat-transform`) labels ply, splat, ksplat, spz and sog
+data with a 180° rotation about Z, because the 3DGS ply convention inherited
+from COLMAP training is *Y-down*: gravity along −Y. A file whose up is −Y
+loads floor-down; one whose up is +Y loads on its head; a Z-up file — Spirula's
+native output — loads on its side. Verified in the source and in the live
+editor, where a synthetic ply with a red tip at −Y rendered tip-up.
+
+```
+vground splat.ply --up-axis -y     # SuperSplat, PlayCanvas, most 3DGS ply viewers
+vground splat.ply                  # glTF, three.js, dvlt (+Y up)
+vground splat.ply --up-axis z      # CloudCompare, QGIS, Blender
+```
+
+The default stays `y` because the pipeline depends on it. Pick the axis for
+the program you are about to open, not the one that sounds conventional.
+
 ## Key flags
 
 | flag | default | meaning |
 |---|---|---|
-| `--cameras` | — | `transforms.json`, COLMAP `images.bin`/`.txt`, or a sparse dir. Settles the sign when the cameras are clear of the scene. |
-| `--up-axis` | `y` | `y` for glTF/three.js, `z` for CloudCompare/QGIS/Blender |
+| `--cameras` | found beside the input | `transforms.json`, COLMAP `images.bin`/`.txt`, a sparse dir, or a dataset dir. Orientations give the axis a prior and the sign on a walkthrough; height gives the sign on a survey. |
+| `--no-cameras` | off | do not look for poses beside the input |
+| `--up-hint` | — | rough up direction in the input's frame (`z`, `-y`, or `x,y,z`), refined within 30°. Beats the camera prior. |
+| `--up-axis` | `y` | `y` glTF/three.js/dvlt; `-y` SuperSplat and most 3DGS ply viewers; `z` CloudCompare/QGIS/Blender; `x`, `-x`, `-z` accepted |
 | `-o`, `--output` | beside the input | output path; **its extension picks the format** |
 | `--to` | extension of `-o` if it names a format, else same as input | `ply`\|`splat`\|`spx`\|`spz`\|`sog`\|`glb`; overrides `-o`'s extension |
 | `--dry-run` | off | estimate and report, write nothing |
@@ -256,12 +358,16 @@ It is the missing half of `gsbox`: gsbox converts and transforms but cannot
 other.
 
 It does **not** replace `dvlt_postprocess.py`. That estimator has camera poses
-and uses them across four branches — a nadir-grid detector, a camera-right null
-space, and two sign checks. vground throws all of that away by construction,
-because it is handed a finished model. On the same scene it will be *less*
-reliable. If you have poses, prefer the pose-based path, or at minimum pass
-`--cameras`.
+throughout and uses them across four branches — a nadir-grid detector, a
+camera-right null space, and two sign checks. vground reads poses only as a
+sidecar, keeps one of those ideas (photographer-up, as a mode rather than a
+mean) and gates it on a frame check. On a nadir survey it will still be *less*
+reliable. Inside the pipeline, prefer the pose-based path; outside it, let
+vground find the poses.
 
-What it claims: the up **axis** is estimated well from geometry alone, and
-deterministically. What it does not claim: that the **sign** is reliable without
-cameras, or that a gsbox pass is lossless.
+What it claims: the up **axis** is estimated well from geometry alone on open
+and stepped scenes, deterministically; on a walkthrough with its poses beside
+it, axis and sign both come from how the camera was held, refined by the floor.
+What it does not claim: that the axis is reliable from geometry alone inside a
+box-shaped room, that the **sign** is reliable without cameras, or that a gsbox
+pass is lossless.

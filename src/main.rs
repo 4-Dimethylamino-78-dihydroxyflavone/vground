@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-vground 0.1.0 — put a 3D model or splat upright
+vground 0.2.0 — put a 3D model or splat upright
 
 USAGE
   vground <input> [options]
@@ -24,11 +24,22 @@ OPTIONS
                         (default: alongside the input, same format)
       --to <ext>        output format: ply|splat|spx|spz|sog|glb; overrides the
                         extension of --output (default: same as input)
-      --up-axis <y|z>   which axis 'up' means (default: y — glTF, three.js)
-                        use z for CloudCompare / QGIS / Blender
-      --cameras <path>  transforms.json, COLMAP images.bin/.txt, or a sparse dir.
-                        Settles the up/down sign when the capture's poses exist.
-      --flip            invert the estimated up direction
+      --up-axis <axis>  which axis 'up' means (default: y — glTF, three.js)
+                          z    CloudCompare / QGIS / Blender
+                          -y   SuperSplat and most 3DGS ply viewers, which
+                               assume the COLMAP Y-down frame
+                          x, -x, -z also accepted
+      --cameras <path>  transforms.json, COLMAP images.bin/.txt, a sparse dir,
+                        or a dataset dir. Camera orientations give the up axis
+                        a prior and settle the sign; camera height settles it
+                        for aerial captures. Looked for beside the input (and
+                        through a Spirula run's config.json) when omitted.
+      --no-cameras      do not look for poses beside the input
+      --up-hint <v>     rough up direction in the input's frame: an axis name
+                        (z, -y, …) or three numbers (0.03,0.73,0.68). vground
+                        refines it within 30°. Beats the camera prior. For a
+                        walkthrough that arrived without its poses.
+      --flip            invert the chosen up direction (applied last)
       --dry-run         estimate and report, write nothing
       --emit-matrix     print the rotation as JSON on stdout
       --sample <n>      splats to sample for estimation (min 1000, default: 400000)
@@ -41,6 +52,9 @@ NOTES
   to gsbox, which rotates positions, splat quaternions and SH bands correctly.
   Run --selftest after upgrading gsbox.
 ";
+
+/// Half-angle of the cone searched around a prior direction.
+const CONE: f64 = 30.0;
 
 fn main() -> ExitCode {
     match run() {
@@ -57,6 +71,9 @@ struct Args {
     output: Option<PathBuf>,
     to: Option<String>,
     up_axis: usize,
+    up_sign: f64,
+    up_hint: Option<[f64; 3]>,
+    no_cameras: bool,
     flip: bool,
     dry_run: bool,
     emit: bool,
@@ -72,6 +89,9 @@ fn parse() -> Result<Args, String> {
         output: None,
         to: None,
         up_axis: 1,
+        up_sign: 1.0,
+        up_hint: None,
+        no_cameras: false,
         flip: false,
         dry_run: false,
         emit: false,
@@ -85,7 +105,7 @@ fn parse() -> Result<Args, String> {
     while i < argv.len() {
         // Reject a flag where a value belongs. Without this, `-o --dry-run`
         // silently sets the output path to the literal string "--dry-run" and
-        // loses the flag.
+        // loses the flag. Single-dash values (`-y`, `-0.1,0.7,0.7`) are values.
         let next = |i: usize, what: &str| -> Result<String, String> {
             match argv.get(i + 1) {
                 Some(v) if v.starts_with("--") => {
@@ -109,11 +129,16 @@ fn parse() -> Result<Args, String> {
                 i += 1;
             }
             "--up-axis" => {
-                a.up_axis = match next(i, "--up-axis")?.to_lowercase().as_str() {
-                    "y" => 1,
-                    "z" => 2,
-                    other => return Err(format!("--up-axis must be y or z, got `{other}`")),
-                };
+                let v = next(i, "--up-axis")?;
+                let (idx, sign) = parse_axis(&v).ok_or_else(|| {
+                    format!("--up-axis must be one of x, y, z, -x, -y, -z, got `{v}`")
+                })?;
+                a.up_axis = idx;
+                a.up_sign = sign;
+                i += 1;
+            }
+            "--up-hint" => {
+                a.up_hint = Some(parse_hint(&next(i, "--up-hint")?)?);
                 i += 1;
             }
             "--sample" => {
@@ -133,6 +158,7 @@ fn parse() -> Result<Args, String> {
                 a.cameras = Some(PathBuf::from(next(i, "--cameras")?));
                 i += 1;
             }
+            "--no-cameras" => a.no_cameras = true,
             "--flip" => a.flip = true,
             "--dry-run" => a.dry_run = true,
             "--emit-matrix" => a.emit = true,
@@ -152,7 +178,69 @@ fn parse() -> Result<Args, String> {
     Ok(a)
 }
 
+/// `x`, `-y`, `+z` … → (index, sign).
+fn parse_axis(s: &str) -> Option<(usize, f64)> {
+    let t = s.trim().to_lowercase();
+    let (sign, rest) = match t.as_bytes().first() {
+        Some(b'-') => (-1.0, &t[1..]),
+        Some(b'+') => (1.0, &t[1..]),
+        _ => (1.0, t.as_str()),
+    };
+    let idx = match rest {
+        "x" => 0,
+        "y" => 1,
+        "z" => 2,
+        _ => return None,
+    };
+    Some((idx, sign))
+}
+
+/// An axis name or `x,y,z`, normalised.
+fn parse_hint(s: &str) -> Result<[f64; 3], String> {
+    if let Some((idx, sign)) = parse_axis(s) {
+        let mut v = [0.0; 3];
+        v[idx] = sign;
+        return Ok(v);
+    }
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "--up-hint needs an axis name (x, -y, z …) or three numbers `x,y,z`, got `{s}`"
+        ));
+    }
+    let mut v = [0.0; 3];
+    for (k, p) in parts.iter().enumerate() {
+        v[k] = p.parse().map_err(|_| format!("--up-hint: `{p}` is not a number"))?;
+    }
+    let n = estimate::dot(v, v).sqrt();
+    if !n.is_finite() || n < 1e-9 {
+        return Err("--up-hint must be a finite, non-zero vector".into());
+    }
+    Ok([v[0] / n, v[1] / n, v[2] / n])
+}
+
+fn axis_label(idx: usize, sign: f64) -> String {
+    format!("{}{}", if sign < 0.0 { "-" } else { "" }, ["x", "y", "z"][idx])
+}
+
+fn angle_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
+    estimate::dot(a, b).clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+/// Angle between two axes regardless of sign.
+fn line_angle_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
+    estimate::dot(a, b).abs().clamp(0.0, 1.0).acos().to_degrees()
+}
+
 const SUFFIX: &str = "_upright_vground";
+
+struct Prior {
+    dir: [f64; 3],
+    /// `hint` or `cameras`.
+    source: &'static str,
+    /// Cluster contrast for a camera prior; 1 for a hint.
+    contrast: f64,
+}
 
 fn run() -> Result<(), String> {
     let a = parse()?;
@@ -260,7 +348,7 @@ fn run() -> Result<(), String> {
         );
     }
 
-    // ── estimate ─────────────────────────────────────────────────────────────
+    // ── estimate: the unconstrained sweep, always ────────────────────────────
     let ax = estimate::gravity_axis(&cloud.normal, &cloud.nw)?;
     // Both figures are coarse-grid, so the comparison is like-for-like.
     let margin = if ax.coarse_score > 0.0 { 1.0 - ax.runner_up / ax.coarse_score } else { 0.0 };
@@ -269,72 +357,276 @@ fn run() -> Result<(), String> {
          (margin {:.0}%)  horizontal {:.0}%",
         ax.up[0], ax.up[1], ax.up[2], ax.score, ax.runner_up, margin * 100.0, ax.horiz_frac * 100.0
     );
+    if ax.manhattan {
+        let (d, s) = ax.candidates[1];
+        eprintln!(
+            "[vground] note    a near-orthogonal axis ±[{:+.3}, {:+.3}, {:+.3}] scores {:.4} \
+             ({:.0}% of the winner): floor/ceiling and a wall family are competing, as in any \
+             box-shaped interior. From geometry alone the winner can be a wall.",
+            d[0], d[1], d[2], s, s / ax.coarse_score * 100.0
+        );
+    }
     if margin < 0.15 {
         eprintln!(
             "[vground] warn    a competing axis scores nearly as well — verify before \
-             trusting this (try --dry-run on a second capture of the same site)"
+             trusting this{}",
+            if ax.manhattan {
+                "; a walkthrough's poses (--cameras) or a rough --up-hint settle it"
+            } else {
+                " (try --dry-run on a second capture of the same site)"
+            }
         );
     }
 
-    let cues = estimate::sign_cues(
-        &cloud.pos, &cloud.col, &cloud.area, &cloud.normal, &cloud.nw, ax.up,
-    );
-    let (mut vote, mut conf) = estimate::resolve_sign(&cues);
-    // `vote` changes units when cameras decide it (cue score vs camera/scene
-    // separation), so the JSON records which one produced the answer.
-    let mut sign_src = "cues";
-    eprintln!(
-        "[vground] sign    {}  confidence {:.2}   \
-         (edge {:+.2}  area {:+.2}  horiz {:+.2}  colour {:+.2}  mass {:+.2})",
-        if vote >= 0.0 { "as-estimated" } else { "INVERTED" },
-        conf, cues.edge, cues.area, cues.horiz, cues.colour, cues.mass
-    );
+    // ── prior: an explicit hint, else the camera orientations ────────────────
+    let mut prior: Option<Prior> = None;
+    if let Some(h) = a.up_hint {
+        eprintln!(
+            "[vground] hint    up ≈ [{:+.3}, {:+.3}, {:+.3}] (--up-hint); refining within {CONE}°",
+            h[0], h[1], h[2]
+        );
+        prior = Some(Prior { dir: h, source: "hint", contrast: 1.0 });
+    }
 
-    // Poses, when offered, outrank every geometric cue: "are the camera centres
-    // above the scene?" is one unambiguous test where the cues are five
-    // ambiguous ones. It is not made the default because a splat handed to you
-    // by someone else rarely arrives with its poses.
-    if let Some(cp) = &a.cameras {
-        let cams = cameras::load(cp)?;
-        let v = cameras::verdict(&cams.centres, &cloud.pos, ax.up);
-        if v.decisive {
-            let above = v.sep > 0.0;
-            let agrees = above == (vote >= 0.0);
-            vote = v.sep;
-            conf = 1.0;
-            sign_src = "cameras";
+    // The camera sidecar: named, or found beside the input. Everything it
+    // yields is gated on the frame check — poses that do not describe this
+    // splat must not be allowed to answer for it.
+    let mut cams: Option<cameras::Cameras> = None;
+    let mut frame: Option<cameras::FrameCheck> = None;
+    let mut mode: Option<cameras::UpMode> = None;
+    let mut outside = 0.0;
+    let mut aerial = false;
+    let cam_path = match (&a.cameras, a.no_cameras) {
+        (Some(p), _) => Some((p.clone(), String::from("(--cameras)"))),
+        (None, true) => None,
+        (None, false) => cameras::discover(&input),
+    };
+    if let Some((cp, how)) = cam_path {
+        let loaded = match cameras::load(&cp) {
+            Ok(c) => Some(c),
+            Err(e) if a.cameras.is_none() => {
+                eprintln!("[vground] warn    poses found {how} could not be read: {e}. Continuing without them.");
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(c) = loaded {
             eprintln!(
-                "[vground] cameras {} poses ({}): centres at {:+.3}, scene at {:+.3} along the \
-                 axis — cameras {} the scene, so sign is {} ({} the geometric vote)",
-                cams.centres.len(),
-                cams.source,
-                v.cam_med,
-                v.scene_med,
-                if above { "above" } else { "below" },
-                if above { "as-estimated" } else { "INVERTED" },
-                if agrees { "confirming" } else { "OVERRIDING" }
+                "[vground] cameras {} poses ({}) {}: {}",
+                commas(c.centres.len()),
+                c.source,
+                how,
+                cameras::tidy(&c.path)
+            );
+            let check = cameras::frame_check(&c, &cloud.pos);
+            if check.has_points {
+                eprintln!(
+                    "[vground] frame   {:.0}% of {} sparse points land within {:.4} of a splat (random \
+                     points: {:.0}%); {:.0}% of camera centres inside the splat's extent — {}",
+                    check.near * 100.0,
+                    commas(c.points.len()),
+                    check.radius,
+                    check.baseline * 100.0,
+                    check.inside * 100.0,
+                    if check.ok { "the poses share the splat's frame" } else { "NOT this splat's frame" }
+                );
+            } else {
+                eprintln!(
+                    "[vground] frame   no points3D beside the poses; {:.0}% of camera centres inside the \
+                     splat's extent — {}",
+                    check.inside * 100.0,
+                    if check.ok { "plausibly the splat's frame" } else { "NOT this splat's frame" }
+                );
+            }
+            if !check.ok {
+                eprintln!(
+                    "[vground] warn    these poses do not describe this splat — a re-run reconstruction, or \
+                     a trainer that normalised its world without writing the model back. Ignoring them."
+                );
+            } else {
+                outside = cameras::outside_fraction(&c.centres, &cloud.pos, ax.up);
+                aerial = outside > 0.8;
+                let m = cameras::up_mode(&c.ups);
+                let n = c.centres.len().max(1) as f64;
+                eprintln!(
+                    "[vground] held    camera-up mode [{:+.3}, {:+.3}, {:+.3}]: {:.0}% of frames within 30°, \
+                     {:.0}% opposed (contrast {:.2}); the mean of the ups |{:.2}| points {:.1}° away{}",
+                    m.dir[0],
+                    m.dir[1],
+                    m.dir[2],
+                    m.with as f64 / n * 100.0,
+                    m.against as f64 / n * 100.0,
+                    m.contrast,
+                    m.mean_len,
+                    if m.mean_len > 1e-9 { angle_deg(m.dir, estimate::norm(m.mean)) } else { 0.0 },
+                    match cameras::rig_disagreement(&c.ups, &c.rig) {
+                        Some(d) => format!("; the camera ids' mean ups differ by {d:.1}°"),
+                        None => String::new(),
+                    }
+                );
+                if aerial {
+                    eprintln!(
+                        "[vground] aerial  {:.0}% of camera centres sit outside the scene's height range along \
+                         the axis: not a walkthrough. Camera orientation says nothing about gravity here; \
+                         camera height does.",
+                        outside * 100.0
+                    );
+                } else if prior.is_none() {
+                    let enough = m.with >= 5 && m.with as f64 >= 0.05 * n;
+                    if m.contrast >= 0.3 && enough {
+                        prior = Some(Prior { dir: m.dir, source: "cameras", contrast: m.contrast });
+                    } else {
+                        eprintln!(
+                            "[vground] warn    the camera-up vectors do not agree on a direction (contrast {:.2}, \
+                             {} frames in the cluster): no orientation prior. A rig with one lens mounted \
+                             upside down looks like this; pass --up-hint if you know the answer.",
+                            m.contrast, m.with
+                        );
+                    }
+                } else {
+                    eprintln!("[vground] note    --up-hint given; camera orientations are reported, not used");
+                }
+                mode = Some(m);
+            }
+            frame = Some(check);
+            cams = Some(c);
+        }
+    } else if a.cameras.is_none() && !a.no_cameras {
+        eprintln!(
+            "[vground] cameras none found beside the input (looked for transforms.json, sparse/0 and a \
+             Spirula config.json up to four levels up)"
+        );
+    }
+
+    // ── resolve the axis ─────────────────────────────────────────────────────
+    let mut up = ax.up;
+    let mut prior_used: Option<(Prior, estimate::NearAxis)> = None;
+    if let Some(p) = prior {
+        let near = estimate::gravity_axis_near(&cloud.normal, &cloud.nw, p.dir, CONE)?;
+        let gdiff = line_angle_deg(near.up, ax.up);
+        if near.at_boundary {
+            eprintln!(
+                "[vground] warn    refining the {} prior ran into the edge of its {CONE}° cone ({:.1}°): no \
+                 horizontal-surface family lies near it. Falling back to the unconstrained axis — check \
+                 the result, or pass --up-hint / --flip.",
+                p.source, near.angle_deg
             );
         } else {
             eprintln!(
-                "[vground] cameras {} poses ({}): centres sit inside the scene \
-                 (separation {:.1}% of extent) — indecisive, keeping the geometric vote",
-                cams.centres.len(),
-                cams.source,
-                v.sep * 100.0
+                "[vground] prior   {}: refined within {CONE}° -> up = [{:+.3}, {:+.3}, {:+.3}]  ({:.1}° from \
+                 the prior; score {:.4}, {:.4} at the prior, horizontal {:.0}%; the unconstrained best \
+                 {:.4} lies {:.1}° away{})",
+                p.source,
+                near.up[0],
+                near.up[1],
+                near.up[2],
+                near.angle_deg,
+                near.score,
+                near.score_at_prior,
+                near.horiz_frac * 100.0,
+                ax.score,
+                gdiff,
+                if gdiff > 45.0 { " — a different surface family, the interior ambiguity above" } else { "" }
+            );
+            up = near.up;
+            prior_used = Some((p, near));
+        }
+    }
+
+    // ── resolve the sign ─────────────────────────────────────────────────────
+    // The cues are always computed on the final axis: as the decision when
+    // nothing better exists, as a cross-check otherwise.
+    let cues = estimate::sign_cues(
+        &cloud.pos, &cloud.col, &cloud.area, &cloud.normal, &cloud.nw, up,
+    );
+    let (cue_vote, cue_conf) = estimate::resolve_sign(&cues);
+    let cue_line = format!(
+        "(edge {:+.2}  area {:+.2}  horiz {:+.2}  colour {:+.2}  mass {:+.2})",
+        cues.edge, cues.area, cues.horiz, cues.colour, cues.mass
+    );
+    let verdict_word = |v: f64| if v >= 0.0 { "as-estimated" } else { "INVERTED" };
+    // `vote` changes units with its source (cue score, cluster contrast, or
+    // camera/scene separation), so the JSON records which one produced it.
+    let mut vote = cue_vote;
+    let mut conf = cue_conf;
+    let mut sign_src = "cues";
+    let mut sign_method = "cues";
+    match &prior_used {
+        Some((p, _)) if p.source == "hint" => {
+            vote = 1.0;
+            conf = 1.0;
+            sign_src = "hint";
+            sign_method = "hint";
+            eprintln!(
+                "[vground] sign    from the hint; the geometric cues alone would say {} (confidence {:.2})   {cue_line}",
+                verdict_word(cue_vote), cue_conf
+            );
+        }
+        Some((p, _)) => {
+            vote = p.contrast;
+            conf = p.contrast.min(1.0);
+            sign_src = "cameras";
+            sign_method = "orientation";
+            eprintln!(
+                "[vground] sign    from camera orientation (contrast {:.2}); the geometric cues alone would \
+                 say {} (confidence {:.2})   {cue_line}",
+                p.contrast, verdict_word(cue_vote), cue_conf
+            );
+        }
+        None => {
+            eprintln!(
+                "[vground] sign    {}  confidence {:.2}   {cue_line}",
+                verdict_word(vote), conf
             );
         }
     }
 
-    if conf < 0.35 {
+    // Camera height: decisive for an aerial capture, informational otherwise.
+    if let (Some(c), Some(f)) = (&cams, &frame) {
+        if f.ok {
+            let v = cameras::verdict(&c.centres, &cloud.pos, up);
+            if aerial && prior_used.is_none() && v.decisive {
+                let above = v.sep > 0.0;
+                let agrees = above == (vote >= 0.0);
+                vote = v.sep;
+                conf = 1.0;
+                sign_src = "cameras";
+                sign_method = "centres";
+                eprintln!(
+                    "[vground] cameras centres at {:+.3}, scene at {:+.3} along the axis — cameras {} the \
+                     scene, so sign is {} ({} the geometric vote)",
+                    v.cam_med,
+                    v.scene_med,
+                    if above { "above" } else { "below" },
+                    verdict_word(v.sep),
+                    if agrees { "confirming" } else { "OVERRIDING" }
+                );
+            } else if aerial {
+                eprintln!(
+                    "[vground] cameras centres sit {} the scene along the axis, which {} the {} sign",
+                    if v.sep > 0.0 { "above" } else { "below" },
+                    if v.sep > 0.0 { "agrees with" } else { "CONTRADICTS" },
+                    sign_src
+                );
+            } else {
+                eprintln!(
+                    "[vground] cameras centres sit inside the scene ({:.0}% outside its height range): a \
+                     walkthrough, so camera height says nothing about the sign",
+                    outside * 100.0
+                );
+            }
+        }
+    }
+
+    if sign_src == "cues" && conf < 0.35 {
         eprintln!(
             "[vground] warn    sign is a close call. If the result is upside down, \
              re-run with --flip{}",
-            if a.cameras.is_none() { " (or pass --cameras)" } else { "" }
+            if cams.is_none() { " (or pass --cameras)" } else { "" }
         );
     }
 
-    let mut up = ax.up;
-    if vote < 0.0 {
+    if vote < 0.0 && prior_used.is_none() {
         up = [-up[0], -up[1], -up[2]];
     }
     if a.flip {
@@ -344,7 +636,8 @@ fn run() -> Result<(), String> {
 
     // ── rotate ───────────────────────────────────────────────────────────────
     let mut target = [0.0; 3];
-    target[a.up_axis] = 1.0;
+    target[a.up_axis] = a.up_sign;
+    let label = axis_label(a.up_axis, a.up_sign);
     let r = gsbox::rodrigues(up, target);
     let (rx, ry, rz) = gsbox::euler_zyx(r);
     let angle = (((r[0][0] + r[1][1] + r[2][2]) - 1.0) / 2.0)
@@ -355,31 +648,68 @@ fn run() -> Result<(), String> {
     // at the same precision gsbox is actually invoked with, so the line is a
     // faithful reproduction of the command that ran.
     eprintln!(
-        "[vground] rotate  up = [{:+.3}, {:+.3}, {:+.3}]   {angle:.2}° to {}-up   ->  \
+        "[vground] rotate  up = [{:+.3}, {:+.3}, {:+.3}]   {angle:.2}° to {label}-up   ->  \
          -rx {rx:.6} -ry {ry:.6} -rz {rz:.6}",
-        up[0], up[1], up[2], ["x", "y", "z"][a.up_axis]
+        up[0], up[1], up[2]
     );
 
     if a.emit {
+        let cands: Vec<String> = ax
+            .candidates
+            .iter()
+            .map(|(d, s)| format!("[{:.9},{:.9},{:.9},{:.9}]", d[0], d[1], d[2], s))
+            .collect();
+        let prior_json = match &prior_used {
+            Some((p, n)) => format!(
+                "{{\"source\":\"{}\",\"dir\":[{:.9},{:.9},{:.9}],\"refined_deg\":{:.6},\"contrast\":{:.6}}}",
+                p.source, p.dir[0], p.dir[1], p.dir[2], n.angle_deg, p.contrast
+            ),
+            None => "null".into(),
+        };
+        let cams_json = match (&cams, &frame) {
+            (Some(c), Some(f)) => format!(
+                "{{\"path\":{},\"poses\":{},\"frame_ok\":{},\"near\":{:.6},\"baseline\":{:.6},\
+                 \"inside\":{:.6},\"outside\":{:.6},\"aerial\":{},\"mode\":{}}}",
+                json_str(&cameras::tidy(&c.path)),
+                c.centres.len(),
+                f.ok,
+                f.near,
+                f.baseline,
+                f.inside,
+                outside,
+                aerial,
+                match &mode {
+                    Some(m) => format!(
+                        "{{\"dir\":[{:.9},{:.9},{:.9}],\"contrast\":{:.6},\"mean_len\":{:.6}}}",
+                        m.dir[0], m.dir[1], m.dir[2], m.contrast, m.mean_len
+                    ),
+                    None => "null".into(),
+                }
+            ),
+            _ => "null".into(),
+        };
         println!(
             "{{\"input\":{},\"output\":{},\"up\":[{:.9},{:.9},{:.9}],\
 \"up_axis\":\"{}\",\"angle_deg\":{:.6},\
 \"rotation\":[[{:.9},{:.9},{:.9}],[{:.9},{:.9},{:.9}],[{:.9},{:.9},{:.9}]],\
 \"euler_deg\":{{\"rx\":{:.6},\"ry\":{:.6},\"rz\":{:.6},\"order\":\"R = Rz*Ry*Rx\"}},\
 \"score\":{:.9},\"runner_up\":{:.9},\"margin\":{:.6},\"horiz_frac\":{:.6},\
-\"sign\":{{\"source\":\"{}\",\"vote\":{:.6},\"confidence\":{:.6},\"edge\":{:.6},\"area\":{:.6},\
-\"horiz\":{:.6},\"colour\":{:.6},\"mass\":{:.6}}}}}",
+\"candidates\":[{}],\"manhattan\":{},\"prior\":{},\"cameras\":{},\
+\"sign\":{{\"source\":\"{}\",\"method\":\"{}\",\"vote\":{:.6},\"confidence\":{:.6},\"edge\":{:.6},\
+\"area\":{:.6},\"horiz\":{:.6},\"colour\":{:.6},\"mass\":{:.6}}}}}",
             json_str(&input.to_string_lossy()),
             json_str(&output.to_string_lossy()),
             up[0], up[1], up[2],
-            ["x", "y", "z"][a.up_axis],
+            label,
             angle,
             r[0][0], r[0][1], r[0][2],
             r[1][0], r[1][1], r[1][2],
             r[2][0], r[2][1], r[2][2],
             rx, ry, rz,
             ax.score, ax.runner_up, margin, ax.horiz_frac,
-            sign_src, vote, conf, cues.edge, cues.area, cues.horiz, cues.colour, cues.mass
+            cands.join(","), ax.manhattan, prior_json, cams_json,
+            sign_src, sign_method, vote, conf,
+            cues.edge, cues.area, cues.horiz, cues.colour, cues.mass
         );
     }
 
@@ -493,4 +823,38 @@ fn commas(n: usize) -> String {
         o.push(c);
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axes_parse_with_and_without_sign() {
+        assert_eq!(parse_axis("y"), Some((1, 1.0)));
+        assert_eq!(parse_axis("-y"), Some((1, -1.0)));
+        assert_eq!(parse_axis("+Z"), Some((2, 1.0)));
+        assert_eq!(parse_axis(" -x "), Some((0, -1.0)));
+        assert_eq!(parse_axis("w"), None);
+        assert_eq!(parse_axis("-"), None);
+        assert_eq!(parse_axis(""), None);
+    }
+
+    #[test]
+    fn hints_accept_axis_names_and_vectors() {
+        assert_eq!(parse_hint("-y").unwrap(), [0.0, -1.0, 0.0]);
+        let v = parse_hint("0.03, 0.73, 0.68").unwrap();
+        assert!((estimate::dot(v, v) - 1.0).abs() < 1e-12);
+        assert!(v[1] > 0.7);
+        assert!(parse_hint("0,0,0").is_err());
+        assert!(parse_hint("1,2").is_err());
+        assert!(parse_hint("a,b,c").is_err());
+    }
+
+    #[test]
+    fn axis_labels_carry_the_sign() {
+        assert_eq!(axis_label(1, 1.0), "y");
+        assert_eq!(axis_label(1, -1.0), "-y");
+        assert_eq!(axis_label(2, 1.0), "z");
+    }
 }

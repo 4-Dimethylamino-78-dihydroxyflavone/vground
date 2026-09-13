@@ -99,15 +99,20 @@ read as two arguments and fails.
 
 ### Which "up" do you want?
 
-There are two conventions and they are both correct:
+Three conventions, all correct, and the wrong one looks exactly like the bug
+you were trying to fix:
 
 ```powershell
-vground quarry.ply                  # Y-up — glTF, three.js, most web viewers (default)
-vground quarry.ply --up-axis z      # Z-up — CloudCompare, QGIS, ArcGIS, Blender
+vground scene.ply --up-axis -y      # SuperSplat, PlayCanvas, most 3DGS ply viewers
+vground scene.ply                   # Y-up — glTF, three.js, dvlt (default)
+vground scene.ply --up-axis z       # Z-up — CloudCompare, QGIS, ArcGIS, Blender
 ```
 
-Pick the one your *next* program expects. Getting this wrong looks exactly like
-the bug you were trying to fix.
+**SuperSplat wants `-y`.** It treats a ply (and splat, ksplat, spz, sog) as
+Y-*down* data — the COLMAP convention every INRIA-style trainer inherits — and
+rotates it 180° about Z on load. A `+y`-up file opens upside down there; a
+Z-up file, which is what Spirula Studio writes, opens on its side. Pick the
+axis for the program you are about to open *next*.
 
 ---
 
@@ -118,35 +123,83 @@ diagnostics. Only `--emit-matrix` writes the *answer* to **stdout** (`--help`
 also prints its usage text there). They are separated so you can capture the
 answer without the chatter.
 
-A healthy run:
+A healthy run on a drone survey:
 
 ```
-[vground] input   quarry.ply  (4,992,606 splats, sampled 416,051, 43% usable normals)
+[vground] input   splat.ply  (4,992,606 splats, sampled 416,051, 43% usable normals)
 [vground] axis    ±[-0.019, -0.001, +1.000]  score 0.1456  runner-up 0.1221 (margin 16%)  horizontal 45%
+[vground] cameras 1,680 poses (transforms.json) (--cameras): D:\...\quarry_splat\transforms.json
+[vground] frame   no points3D beside the poses; 0% of camera centres inside the splat's extent — plausibly the splat's frame
+[vground] held    camera-up mode [+0.468, -0.653, +0.595]: 11% of frames within 30°, 9% opposed (contrast 0.10); the mean of the ups |0.02| points 46.7° away
+[vground] aerial  100% of camera centres sit outside the scene's height range along the axis: not a walkthrough. Camera orientation says nothing about gravity here; camera height does.
 [vground] sign    as-estimated  confidence 0.03   (edge -0.35  area +0.51  horiz +0.18  colour +0.03  mass -0.28)
-[vground] cameras 1680 poses (transforms.json): centres at +0.093, scene at -131.228 along the axis
-                  — cameras above the scene, so sign is as-estimated (confirming the geometric vote)
+[vground] cameras centres at +0.093, scene at -131.228 along the axis — cameras above the scene, so sign is as-estimated (confirming the geometric vote)
 [vground] rotate  up = [-0.019, -0.001, +1.000]   90.06° to y-up   ->  -rx -90.034944 -ry -1.076849 -rz -1.076192
 [vground] note    gsbox re-encodes via its 8-bit splat model: ...
-[vground] wrote   quarry_upright_vground.ply  (gsbox p2p)
+[vground] wrote   splat_upright_vground.ply  (gsbox p2p)
 ```
 
-Read those two vector lines carefully, because they are different things:
+And on a handheld 360° walkthrough of a laundry room, straight from a Spirula
+run, with nothing but the file named:
 
-- **`axis ±[...]`** is the *unsigned* axis — the line gravity lies along. The
-  sweep searches the `+Z` hemisphere, so it is normally reported in the `+Z` half
-  of the input's frame, which means it can point at the ground while the run is
-  perfectly correct. (Refinement isn't clamped back to that hemisphere, so a file
-  that is already Y-up — gravity sitting on the frame's equator — can report a
-  tiny negative `z`. That is not a fault.) The `±` is there to remind you not to
-  read a direction out of this line at all.
-- **`rotate up = [...]`** is the *resolved* direction after the sign vote, any
-  camera verdict, and `--flip`. **This is the one that says which way is up.**
+```
+[vground] input   splat.ply  (2,963,224 splats, sampled 423,318, 38% usable normals)
+[vground] axis    ±[+0.092, -0.705, +0.704]  score 0.1222  runner-up 0.1135 (margin 7%)  horizontal 23%
+[vground] note    a near-orthogonal axis ±[+0.030, +0.732, +0.680] scores 0.1135 (93% of the winner): floor/ceiling and a wall family are competing, as in any box-shaped interior. From geometry alone the winner can be a wall.
+[vground] warn    a competing axis scores nearly as well — verify before trusting this; a walkthrough's poses (--cameras) or a rough --up-hint settle it
+[vground] cameras 1,453 poses (colmap) via Spirula D:\...\outputs\..._20260913-084953\config.json: D:\...\sparse\0\images.bin
+[vground] frame   90% of 508,622 sparse points land within 0.0050 of a splat (random points: 11%); 99% of camera centres inside the splat's extent — the poses share the splat's frame
+[vground] held    camera-up mode [-0.017, +0.771, +0.637]: 23% of frames within 30°, 5% opposed (contrast 0.61); the mean of the ups |0.38| points 50.5° away; the camera ids' mean ups differ by 3.8°
+[vground] prior   cameras: refined within 30° -> up = [+0.027, +0.727, +0.686]  (4.6° from the prior; score 0.1135, 0.1127 at the prior, horizontal 18%; the unconstrained best 0.1222 lies 88.5° away — a different surface family, the interior ambiguity above)
+[vground] sign    from camera orientation (contrast 0.61); the geometric cues alone would say as-estimated (confidence 0.41)   (edge +1.00  area -0.79  horiz -0.13  colour -0.18  mass +0.45)
+[vground] cameras centres sit inside the scene (0% outside its height range): a walkthrough, so camera height says nothing about the sign
+[vground] rotate  up = [+0.027, +0.727, +0.686]   136.62° to -y-up   ->  -rx 136.539423 -ry 3.917968 -rz -1.562060
+[vground] note    gsbox re-encodes via its 8-bit splat model: ...
+[vground] wrote   splat_upright_vground.ply  (gsbox p2p)
+```
 
-The Euler angles on the `rotate` line are exactly what gets handed to gsbox, so
-you can reproduce the write by hand if you want to.
+That second run is worth reading line by line, because it is the case that
+used to come out wrong:
 
-### The three numbers actually worth checking
+- **`axis ±[...]`** is the *unsigned* axis from geometry alone — the line the
+  polarization sweep likes best. The sweep searches the `+Z` hemisphere, so it
+  is normally reported in the `+Z` half of the input's frame, which means it
+  can point at the ground while the run is perfectly correct. (Refinement isn't
+  clamped back to that hemisphere, so a file that is already Y-up can report a
+  tiny negative `z`. That is not a fault.) The `±` is there to remind you not
+  to read a direction out of this line at all. Here it is a **wall**.
+- **`note ... competing`** says why: in a box-shaped room, floor/ceiling and
+  each wall family are equally clean sets of normals, and the one with the most
+  splat area wins. Geometry alone cannot tell them apart. This note is the
+  signal to make sure poses were found, or to give a `--up-hint`.
+- **`cameras`** says where the poses came from — named with `--cameras`, or
+  found beside the input, here through the Spirula run's `config.json`.
+- **`frame`** is the check that those poses describe *this* splat. The
+  reconstruction's own sparse points are the witness: in a shared frame most of
+  them land on a splat, in a foreign frame they scatter like the random-points
+  figure. Poses that fail this are ignored, loudly.
+- **`held`** is how the camera was carried. The *mode* of the per-frame up
+  vectors is the prior; the *mean* — what the trainer oriented the file by —
+  is printed beside it. Here the mean sits 50° from the mode, because most
+  frames were pointed into washing-machine drums. That is the whole reason the
+  file opened tilted.
+- **`prior`** is the refinement: the sweep re-run inside a 30° cone around the
+  mode, where the local maximum is the floor. It moved 4.6°, and the line says
+  how far the unconstrained best sits from it and whether that is a different
+  family.
+- **`aerial`** appears instead when the camera centres sit outside the scene's
+  height range — a drone survey. Then orientation is ignored, and the old
+  camera-height test decides the sign, exactly as in v0.1.
+- **`sign`** names its source: `from camera orientation`, `from the hint`, or
+  the five geometric cues. The cues are always printed as a cross-check; on
+  the survey above they are the decision, on the walkthrough they are just
+  an opinion (and one that would have been wrong at three of five cues).
+- **`rotate up = [...]`** is the *resolved* direction after all of that and
+  `--flip`. **This is the one that says which way is up.** The Euler angles on
+  it are exactly what gets handed to gsbox, so you can reproduce the write by
+  hand.
+
+### The numbers actually worth checking
 
 **`usable normals`** — the share of sampled splats flat enough for their minor
 axis to mean "surface normal". Round or near-transparent Gaussians are skipped.
@@ -154,41 +207,79 @@ axis to mean "surface normal". Round or near-transparent Gaussians are skipped.
 
 **`margin`** — how much better the winning axis is than the best *genuinely
 different* one (at least 20° away). High margin means the scene decisively
-picked an axis. Below 15% you get a warning: a competing axis explains the scene
-nearly as well, so verify before trusting it.
+picked an axis. Below 15% you get a warning. Indoors, expect it low — that is
+the wall-versus-floor competition, and the `note` line will say so.
 
-**`confidence`** on the sign line — this is the one that bites. It is the
-combined strength of five geometric votes about which end of the axis is up.
-Near 1.0 is decisive; below 0.35 you get a warning. **The axis is usually right
-and the sign is the risk.** See §6 if the result comes out upside down.
+**`frame`** — if it says `NOT this splat's frame`, nothing camera-derived was
+used, whatever else the log says.
 
-The `cameras` line overrides all of that **only when it is decisive** — the
-camera centres have to sit more than 5% of the scene's extent away from the
-scene median along the axis. When they do, the line says whether it *confirmed*
-or *OVERRODE* the geometric vote. When they don't — a walkthrough, a mid-tunnel
-capture, anything where the cameras are *inside* the scene — it prints
-`indecisive, keeping the geometric vote` and the five weak cues still decide.
-Passing `--cameras` is not the same as the cameras having answered; check the
-line, or check `sign.source` in `--emit-matrix` output.
+**`contrast`** on the `held` line — how one-sided the camera-up cluster is.
+Near 1 for a camera carried one way up throughout; the prior is refused below
+0.3, which is what a rig with one lens mounted upside down looks like.
+
+**`confidence`** on the sign line — for the five geometric cues, the combined
+strength of their votes; below 0.35 you get a warning. **When the cues are the
+only source, the sign is the risk.** See §6 if the result comes out upside
+down.
+
+Passing `--cameras` is not the same as the cameras having answered: the poses
+may fail the frame check, the orientation cluster may be too weak, the
+refinement may run into the edge of its cone. Read the lines, or read
+`sign.source` and `cameras.frame_ok` in the `--emit-matrix` output.
 
 ---
 
 ## 4. Copy-paste recipes
 
+### A Spirula / Insta360 walkthrough, straight to SuperSplat
+
+The poses are found through the run's `config.json`, the axis and sign come
+from how the camera was held, and `-y` is the frame SuperSplat expects:
+
+```powershell
+vground "D:\...\VID_20260912_235315_00_012_dataset\outputs\...\step-000050000.ckpt\splat.ply" --dry-run --up-axis -y
+vground "D:\...\VID_20260912_235315_00_012_dataset\outputs\...\step-000050000.ckpt\splat.ply" --up-axis -y
+```
+
+Look for `prior   cameras:` in the log. If the log says `cameras none found`,
+the run directory has moved away from its dataset; name the poses yourself.
+
 ### Use the camera poses when you have them
 
-This is the single biggest quality improvement available. If the capture came
-from your own pipeline, the poses are probably sitting right next to the splat:
+This is the single biggest quality improvement available. vground looks for
+them beside the input — `transforms.json`, a COLMAP `sparse/0`, or a Spirula
+`config.json`, up to four folders up — so usually there is nothing to pass.
+When they live elsewhere:
 
 ```powershell
 vground "D:\Splats\quarry.ply" --cameras "D:\Splats\transforms.json"
 vground "D:\Splats\quarry.ply" --cameras "D:\Splats\sparse"        # COLMAP dir
 vground "D:\Splats\quarry.ply" --cameras "D:\Splats\sparse\0\images.bin"
+vground "D:\Splats\quarry.ply" --cameras "D:\Captures\site_dataset"  # a whole dataset dir
+vground "D:\Splats\quarry.ply" --no-cameras                          # geometry only
 ```
 
 Accepted: nerfstudio `transforms.json`, COLMAP `images.bin` or `images.txt`, or
 a directory containing them (it looks for `images.bin`, `images.txt`,
-`0/images.bin`, `0/images.txt` in that order).
+`0/images.bin`, `0/images.txt`, then the same under `sparse/`). A COLMAP
+`points3D.bin`/`.txt` beside the images is read too — it is what proves the
+poses and the splat share a frame.
+
+### No poses at all: give it a hint
+
+A splat that arrived on its own from an indoor capture will often print the
+`competing` note and may pick a wall. Open it once in any viewer, decide
+roughly which way is up *in the file's own axes*, and say so:
+
+```powershell
+vground "D:\Splats\room.ply" --up-hint z --up-axis -y                # "it's roughly Z-up"
+vground "D:\Splats\room.ply" --up-hint -y --up-axis -y               # "roughly -Y-up"
+vground "D:\Splats\room.ply" --up-hint 0.03,0.73,0.68 --up-axis -y   # a vector, e.g. from a previous run
+```
+
+The hint needs to be within 30° of the truth. vground refines it against the
+floor and wall normals and reports how far it moved; if it reports running
+into the edge of the cone, the hint was pointing at nothing horizontal.
 
 ### Upright and change format in one pass
 
@@ -260,25 +351,37 @@ vground "D:\Splats\quarry.ply" --dry-run --emit-matrix 2>$null |
 ```jsonc
 {
   "input": "...", "output": "...",
-  "up": [-0.019, -0.001, 0.999],       // estimated up, in the input's frame
-  "up_axis": "y", "angle_deg": 90.06,
-  "rotation": [[...],[...],[...]],     // 3x3, row-major
-  "euler_deg": { "rx": -90.03, "ry": -1.08, "rz": -1.08, "order": "R = Rz*Ry*Rx" },
-  "score": 0.1456, "runner_up": 0.1221, "margin": 0.16, "horiz_frac": 0.45,
-  "sign": { "source": "cues", "vote": 0.012028, "confidence": 0.030071, "edge": -0.350000, ... }
+  "up": [0.027, 0.727, 0.686],          // resolved up, in the input's frame
+  "up_axis": "-y", "angle_deg": 136.62,
+  "rotation": [[...],[...],[...]],      // 3x3, row-major
+  "euler_deg": { "rx": 136.54, "ry": 3.92, "rz": -1.56, "order": "R = Rz*Ry*Rx" },
+  "score": 0.1222, "runner_up": 0.1135, "margin": 0.07, "horiz_frac": 0.23,
+  "candidates": [[0.092,-0.705,0.704,0.1222], [0.030,0.732,0.680,0.1135], ...],  // distinct sweep maxima, best first
+  "manhattan": true,                    // runner-up near-orthogonal and within 30%: floor vs wall
+  "prior": { "source": "cameras", "dir": [...], "refined_deg": 4.56, "contrast": 0.61 },   // or null
+  "cameras": { "path": "...", "poses": 1453, "frame_ok": true, "near": 0.90, "baseline": 0.11,
+               "inside": 0.99, "outside": 0.0, "aerial": false, "mode": { "dir": [...], "contrast": 0.61, "mean_len": 0.38 } },  // or null
+  "sign": { "source": "cameras", "method": "orientation", "vote": 0.61, "confidence": 0.61, "edge": 1.0, ... }
 }
 ```
 
-`up` already has the sign resolved, so it is safe to use directly. Two fields
+`up` already has the sign resolved, so it is safe to use directly. Fields that
 need care:
 
-- **`sign.source`** is `"cues"` or `"cameras"`, and it changes what `vote`
-  *means*: with `cues` it is the weighted geometric vote (roughly −1…+1); with
-  `cameras` it is the camera/scene separation as a fraction of scene extent.
-  Only the sign is comparable between them.
-- **`sign.confidence`** is `1.0` whenever `source` is `cameras` — asserted, not
-  measured. It saturates for cue votes too (anything at or past |0.4| prints
-  1.00), so treat it as a traffic light, not a probability.
+- **`sign.source`** is `"cues"`, `"cameras"` or `"hint"`, and **`sign.method`**
+  says which camera test decided — `"orientation"` (a walkthrough) or
+  `"centres"` (a survey). `vote` changes units with them: the weighted
+  geometric vote (roughly −1…+1) for cues, the camera-up cluster contrast for
+  orientation, the camera/scene separation as a fraction of scene extent for
+  centres, and `1` for a hint. Only its sign is comparable across them.
+- **`sign.confidence`** is `1.0` for centres and hints — asserted, not
+  measured — and the cluster contrast for orientation. It saturates for cue
+  votes too (anything at or past |0.4| prints 1.00), so treat it as a traffic
+  light, not a probability.
+- **`cameras.frame_ok`** false means the poses were found and *not used*.
+  `prior` is `null` in that case, and `sign.source` is `"cues"`.
+- **`manhattan`** true means geometry alone could have picked a wall. With a
+  `prior` present that is resolved; without one, look at the model.
 
 > **Do not use `>` to save it.** Windows PowerShell 5.1 redirects as **UTF-16LE**
 > (first bytes `FF FE`), which most JSON parsers reject outright — measured on a
@@ -305,9 +408,10 @@ convention and a folder of confidently wrong outputs.
 | flag | default | what it does |
 |---|---|---|
 | *(first argument)* | — | **The splat to straighten.** `ply`, `splat`, `spx`, `spz`, `sog`, `ksplat`, `glb`. |
-| `--cameras <path>` | — | **Poses to settle the up/down sign.** Use whenever they exist. |
+| `--up-axis <axis>` | `y` | `-y` for SuperSplat and most 3DGS ply viewers; `y` for glTF/three.js/dvlt; `z` for CloudCompare/QGIS/Blender. `x`, `-x`, `-z` also accepted. |
+| `--cameras <path>` | found beside the input | **Poses.** On a walkthrough they give the axis its prior and the sign; on a survey, the sign. Pass a `transforms.json`, COLMAP `images.*`, a sparse dir or a dataset dir when they are not beside the splat. |
+| `--up-hint <v>` | — | **A rough up, in the file's axes** (`z`, `-y`, or `x,y,z`), refined within 30°. For an interior with no poses. Beats the camera prior. |
 | `--dry-run` | off | Estimate and report; write nothing. Use before every real run. |
-| `--up-axis <y\|z>` | `y` | `y` for web viewers/glTF, `z` for CloudCompare/QGIS/Blender. |
 | `-o`, `--output <file>` | beside the input | Where to write. |
 | `--to <ext>` | same as input | Convert while uprighting. `ksplat` is not a valid target. |
 | `--flip` | off | Invert the chosen direction. The fix when output is upside down. |
@@ -317,6 +421,7 @@ convention and a folder of confidently wrong outputs.
 | flag | default | when to change |
 |---|---|---|
 | `--emit-matrix` | off | Scripting, auditing, or applying the rotation with your own tooling. |
+| `--no-cameras` | off | Do not look for poses beside the input. For a deliberately geometry-only run. |
 | `--sample <n>` | 400000 | Splats sampled for estimation. Minimum 1000. Raising it is nearly free (the sweep is O(1) per direction); lowering it only helps on very slow storage. |
 | `--gsbox <path>` | auto-discovered | If gsbox isn't where vground looks. |
 | `--selftest` | — | After upgrading gsbox. |
@@ -335,8 +440,16 @@ convention and a folder of confidently wrong outputs.
   changes when you change it, that means the sign is unresolved — not that one
   setting is better. Fix it with poses, not by resampling.
 - **`--flip` is applied *after* everything else**, including a decisive
-  `--cameras` verdict. If you pass both and they disagree, `--flip` wins — it is
-  a manual override, so use it only when you have looked at the result.
+  `--cameras` verdict and an `--up-hint`. If you pass both and they disagree,
+  `--flip` wins — it is a manual override, so use it only when you have looked
+  at the result.
+- **`--up-hint` beats the camera prior.** Both are still reported. Give a hint
+  when the poses are wrong or missing, not as a matter of routine.
+- **Camera orientation assumes a convention per format.** COLMAP `images.*`
+  is read as OpenCV (camera +y is the image bottom), `transforms.json` as
+  OpenGL (camera +y is the image top). A `transforms.json` written in OpenCV
+  convention comes out upside down; the cue vote on the `sign` line will
+  disagree with it, and `--flip` fixes it.
 - **`--dry-run` is not free.** gsbox must still be findable, and a non-ply input
   is still decoded to a temporary ply before the estimate. It is cheap for ply
   inputs and merely *cheaper* for everything else.
@@ -359,10 +472,16 @@ convention and a folder of confidently wrong outputs.
 | ``unknown option `--to=ply` (try --help)`` | Use a space: `--to ply`. The `=` form isn't supported. |
 | ``--output needs a value, but got the flag `--dry-run` `` | You left a value off. vground refuses to treat the next flag as your filename. |
 | `the ply payload ends before its header's vertex count` | The file is truncated — probably an interrupted write or copy. The estimate still runs on what was readable; treat the result as provisional and re-copy the file. |
+| **It opens on its side or upside down in SuperSplat** | Wrong target axis, not a wrong estimate. SuperSplat reads ply as Y-down: re-run with `--up-axis -y`. A Z-up file (Spirula's native output) lands on its side there; a `+y` file lands on its head. |
+| **The result is tilted, or a wall has become the floor** | An interior with no usable poses: geometry alone picked a wall family, and the log said so (`competing`). Make sure `cameras` found the poses and `frame` accepted them, or give `--up-hint`. |
 | **The result is upside down** | The sign vote lost. First try `--cameras` with the capture's poses — that settles it properly. If you have no poses, `--flip`. |
-| `sign is a close call` warning | The five geometric cues disagreed. The answer may still be right, but check it. Aerial nadir surveys are the known weak case. |
+| `cameras none found beside the input` | Nothing to discover. Pass `--cameras` with the poses, or `--up-hint` if they are gone. Harmless outdoors on a decisive scene. |
+| `these poses do not describe this splat` | The frame check failed: the sparse points do not land on the splat (or, without points, the centres are nowhere near it). Usually a re-run reconstruction or a trainer that normalised its world without writing the model back. The poses are ignored; find the ones that match, or use `--up-hint`. |
+| `the camera-up vectors do not agree on a direction` | The orientation cluster has no majority — the classic cause is a two-lens rig with one lens mounted upside down. No prior is taken. `--up-hint` if you know the answer. |
+| `refining the ... prior ran into the edge of its 30° cone` | There is no horizontal-surface family near the prior: the camera was carried more than ~30° off level, or the hint was wrong. vground fell back to geometry alone. Give a better hint. |
+| `sign is a close call` warning | The five geometric cues disagreed and nothing better was available. The answer may still be right, but check it. Aerial nadir surveys are the known weak case. |
 | The result flips when you change `--sample` | Measured, and expected when the sign is marginal. It means the sign is genuinely unresolved. Use `--cameras`; do not hunt for the sample size that "looks right". |
-| `a competing axis scores nearly as well` | Low margin. Common in scenes with little vertical structure, or mostly-round Gaussians. Verify against a second capture of the same site if you can. |
+| `a competing axis scores nearly as well` | Low margin. Indoors this is the floor-versus-wall competition and the note above it says so — poses or a hint resolve it. Outdoors it means little vertical structure or mostly-round Gaussians; verify against a second capture of the same site if you can. |
 | `only N% of sampled splats are flat enough` | Under-trained or very noisy splats. The axis estimate is weakly supported; treat the result as a suggestion. |
 | `no per-splat rotation/scale fields` | You pointed it at a plain point cloud or a mesh. v1 estimates from splat normals only; mesh support is deferred. |
 | `is already a vground output; refusing to rotate it twice` | Working as designed. Rotate the original, not the result. |
@@ -383,11 +502,13 @@ Measured on a 4,992,606-splat, 1.24 GB capture:
 | stage | time |
 |---|---|
 | sample + estimate (`--dry-run` stops here) | **1.1 s** |
+| reading the poses, the frame check and the orientation prior | +0.1–0.4 s (1,680 poses; 1,453 poses with 508k sparse points) |
 | gsbox write | ~47 s |
 | **full run** | **48.5 s** |
 
-Roughly 98% of a real run is gsbox rewriting the file, which is why `--dry-run`
-is cheap enough to use every time.
+On the 2.96M-splat, 735 MB Insta360 scan the whole dry-run is ~1.1 s warm and
+the write 28 s. Roughly 98% of a real run is gsbox rewriting the file, which
+is why `--dry-run` is cheap enough to use every time.
 
 ---
 
@@ -411,7 +532,11 @@ is cheap enough to use every time.
   the compressed targets, position and scale quantisation on top. vground only
   prints the requantisation note for `ply` output; the compressed formats lose
   strictly more, silently.
-- It does **not** guarantee the sign — not even with `--cameras`. Poses settle it
-  only when the camera centres sit clearly outside the scene; otherwise vground
-  reports `indecisive` and falls back to the five geometric cues. Read §3, and
-  check `sign.source`.
+- It does **not** guarantee the sign — not even with `--cameras`. On a survey
+  the poses settle it through camera height; on a walkthrough through camera
+  orientation, which rests on a per-format convention (§5). When neither
+  applies, the five geometric cues decide, weakly. Read §3, and check
+  `sign.source`.
+- It does **not** resolve a box-shaped interior from geometry alone. Floor and
+  walls are equally good answers to the polarization objective; poses or a
+  `--up-hint` are what pick the floor. The `competing` note is the tell.
