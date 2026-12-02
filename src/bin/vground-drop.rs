@@ -34,6 +34,9 @@ USAGE
 
 OPTIONS
   -t, --target <v>   supersplat | yup | zup   (default: ask; remembers the last)
+  -f, --format <f>   same | ply | sog | spz | spx   (default: ask; same as
+                     the input under --yes). sog and spz are the compact
+                     formats SuperSplat loads; both are lossy.
       --yes          write the recommended plan without asking (needs
                      --target). AUTO and REUSE rows are written; a FIXED
                      axis the tool guessed is skipped, never written unseen.
@@ -41,7 +44,8 @@ OPTIONS
   -h, --help         this
 
 Writes <name>_<target>_vground.<ext> beside each input. Originals are never
-touched. Folders are searched up to four levels deep for .ply .splat .spx
+touched. For SuperSplat the file name is kept to 100 characters (its limit)
+by trimming the front of the name. Folders are searched up to four levels deep for .ply .splat .spx
 .spz .sog .ksplat .glb, skipping anything already ending in _vground.
 ";
 
@@ -51,6 +55,8 @@ struct Target {
     name: &'static str,
     axis: &'static str,
     who: &'static str,
+    /// Longest file name (with extension) the viewer accepts, if it has a cap.
+    max_name: Option<usize>,
 }
 
 const TARGETS: [Target; 3] = [
@@ -59,9 +65,10 @@ const TARGETS: [Target; 3] = [
         name: "SuperSplat",
         axis: "-y",
         who: "also PlayCanvas and most 3DGS .ply viewers, which read ply as Y-down",
+        max_name: Some(100),
     },
-    Target { id: "yup", name: "Y-up", axis: "y", who: "glTF, three.js, dvlt" },
-    Target { id: "zup", name: "Z-up", axis: "z", who: "Blender, CloudCompare, QGIS" },
+    Target { id: "yup", name: "Y-up", axis: "y", who: "glTF, three.js, dvlt", max_name: None },
+    Target { id: "zup", name: "Z-up", axis: "z", who: "Blender, CloudCompare, QGIS", max_name: None },
 ];
 
 const EXTS: [&str; 7] = ["ply", "splat", "spx", "spz", "sog", "ksplat", "glb"];
@@ -92,12 +99,14 @@ fn main() {
 struct Opts {
     inputs: Vec<PathBuf>,
     target: Option<usize>,
+    /// `None` = not given; `Some(None)` = same as input; `Some(Some(ext))`.
+    format: Option<Option<&'static str>>,
     yes: bool,
     dry_run: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { inputs: vec![], target: None, yes: false, dry_run: false };
+    let mut o = Opts { inputs: vec![], target: None, format: None, yes: false, dry_run: false };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -114,6 +123,13 @@ fn parse_args() -> Result<Opts, String> {
                 );
                 i += 1;
             }
+            "-f" | "--format" => {
+                let v = argv.get(i + 1).ok_or("--format needs a value")?;
+                o.format = Some(
+                    format_from(v).ok_or_else(|| format!("--format must be same, ply, sog, spz or spx, got `{v}`"))?,
+                );
+                i += 1;
+            }
             "--yes" => o.yes = true,
             "--dry-run" => o.dry_run = true,
             s if s.starts_with("--") => return Err(format!("unknown option `{s}` (try --help)")),
@@ -122,6 +138,18 @@ fn parse_args() -> Result<Opts, String> {
         i += 1;
     }
     Ok(o)
+}
+
+/// `Some(None)` keeps the input's format.
+fn format_from(s: &str) -> Option<Option<&'static str>> {
+    match s.trim().trim_start_matches('.').to_lowercase().as_str() {
+        "" | "same" | "keep" | "1" => Some(None),
+        "ply" => Some(Some("ply")),
+        "sog" | "s" | "2" => Some(Some("sog")),
+        "spz" | "z" | "3" => Some(Some("spz")),
+        "spx" => Some(Some("spx")),
+        _ => None,
+    }
 }
 
 fn target_from(s: &str) -> Option<usize> {
@@ -159,6 +187,11 @@ fn run(ui: &Ui) -> Result<(), String> {
     };
     let target = &TARGETS[t];
     save_last_target(t);
+    let fmt: Option<&'static str> = match o.format {
+        Some(f) => f,
+        None if o.yes || o.dry_run || !io::stdin().is_terminal() => None,
+        None => ask_format(ui),
+    };
     println!(
         "\nTarget: {} (up = {}) — {}",
         ui.bold(target.name),
@@ -168,7 +201,7 @@ fn run(ui: &Ui) -> Result<(), String> {
 
     // ── probe: one vground dry run per file, ~1 s each for ply ──────────────
     println!("\nEstimating ({} file{}) …", files.len(), if files.len() == 1 { "" } else { "s" });
-    let outputs = plan_outputs(&files, target);
+    let outputs = plan_outputs(&files, target, fmt);
     let mut rows: Vec<Row> = Vec::new();
     for (k, (f, out)) in files.iter().zip(outputs).enumerate() {
         print!("  [{}/{}] {} ", k + 1, files.len(), short_name(f, 56));
@@ -659,31 +692,62 @@ fn axis_index(a: &str) -> (usize, bool) {
     (i, neg)
 }
 
-fn output_for(input: &Path, t: &Target) -> PathBuf {
+fn output_for(input: &Path, t: &Target, fmt: Option<&str>) -> PathBuf {
+    named(input, t, fmt, "")
+}
+
+/// `<stem><extra>_<target>_vground.<ext>` beside the input, with the stem
+/// trimmed from the front when the viewer caps file-name length. The tail is
+/// what survives because that is where run names differ (timestamp, `_edited`).
+fn named(input: &Path, t: &Target, fmt: Option<&str>, extra: &str) -> PathBuf {
     let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = input.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    // gsbox cannot write ksplat; ply is the lossless choice.
-    let ext = if ext == "ksplat" { "ply".to_string() } else { ext };
-    input.with_file_name(format!("{stem}_{}{MARK}.{ext}", t.id))
+    let ext = match fmt {
+        Some(f) => f.to_string(),
+        None => {
+            let e = input.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            // gsbox cannot write ksplat; ply is the lossless choice.
+            if e == "ksplat" { "ply".to_string() } else { e }
+        }
+    };
+    let suffix = format!("{extra}_{}{MARK}.{ext}", t.id);
+    let stem = match t.max_name {
+        Some(max) => {
+            let room = max.saturating_sub(suffix.chars().count());
+            let c: Vec<char> = stem.chars().collect();
+            if c.len() > room {
+                let tail: String = c[c.len() - room..].iter().collect();
+                // Do not start a name on punctuation left over from the cut.
+                tail.trim_start_matches(|ch: char| !ch.is_alphanumeric()).to_string()
+            } else {
+                stem
+            }
+        }
+        None => stem,
+    };
+    input.with_file_name(format!("{stem}{suffix}"))
 }
 
 /// Output paths for a batch, made unique: two inputs that would map onto one
-/// file (`scan.ply` and `scan.ksplat` both → `.ply`) keep their source
-/// extension in the name instead of overwriting each other.
-fn plan_outputs(files: &[PathBuf], t: &Target) -> Vec<PathBuf> {
-    let naive: Vec<PathBuf> = files.iter().map(|f| output_for(f, t)).collect();
+/// file (`scan.ply` and `scan.ksplat` both → `.ply`, or two long names that
+/// trim to the same tail) are told apart instead of overwriting each other.
+fn plan_outputs(files: &[PathBuf], t: &Target, fmt: Option<&str>) -> Vec<PathBuf> {
+    let same = |a: &Path, b: &Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+    let naive: Vec<PathBuf> = files.iter().map(|f| output_for(f, t, fmt)).collect();
     let mut outs = naive.clone();
     for k in 0..outs.len() {
         // Judged against the unrenamed list, so every member of a clash is
         // renamed, not all but the last.
-        let clash =
-            (0..naive.len()).any(|o| o != k && naive[o].to_string_lossy().eq_ignore_ascii_case(&naive[k].to_string_lossy()));
-        if clash {
-            let f = &files[k];
-            let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let src = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            let ext = outs[k].extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-            outs[k] = f.with_file_name(format!("{stem}_{src}_{}{MARK}.{ext}", t.id));
+        if (0..naive.len()).any(|o| o != k && same(&naive[o], &naive[k])) {
+            let src = files[k].extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            outs[k] = named(&files[k], t, fmt, &format!("_{src}"));
+        }
+    }
+    // Whatever still collides (same extension, same trimmed tail) is numbered.
+    for k in 0..outs.len() {
+        let mut n = 2;
+        while (0..k).any(|o| same(&outs[o], &outs[k])) {
+            outs[k] = named(&files[k], t, fmt, &format!("_{n}"));
+            n += 1;
         }
     }
     outs
@@ -837,7 +901,16 @@ fn write_one(ui: &Ui, vground: &Path, r: &Row, t: &Target, label: &str) -> Resul
 
 fn print_plan(ui: &Ui, rows: &[Row], t: &Target) {
     println!("\n{}", ui.bold(&format!("Plan — {} ({}-up)", t.name, t.axis)));
-    if rows.iter().any(|r| r.action.writes() && r.output.extension().is_some_and(|e| e.eq_ignore_ascii_case("ply"))) {
+    let is = |r: &Row, exts: &[&str]| {
+        r.action.writes() && r.output.extension().is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+    };
+    if rows.iter().any(|r| is(r, &["sog", "spz", "spx"])) {
+        println!(
+            "{}",
+            ui.dim("Note: sog/spz/spx are lossy: positions go onto a fixed-point grid and colour/SH are quantised.\n      Keep the originals as masters.")
+        );
+    }
+    if rows.iter().any(|r| is(r, &["ply"])) {
         println!(
             "{}",
             ui.dim("Note: gsbox re-encodes through an 8-bit splat model (orientation ~0.9° median, colour/SH 8-bit);\n      positions and scales stay exact. Keep the originals as masters.")
@@ -883,6 +956,20 @@ fn print_plan(ui: &Ui, rows: &[Row], t: &Target) {
                     "        {}",
                     ui.dim(&format!("levels a {off:.1}° tilt that a plain {axis}-up remap would leave in"))
                 );
+            }
+        }
+        if r.action.writes() {
+            let full = format!(
+                "{}_{}{MARK}",
+                r.input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                t.id
+            );
+            let got = r.output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = r.output.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            if got != full {
+                println!("        {}", ui.dim(&format!("-> {name}  ({} chars)", name.chars().count())));
+            } else if r.output.extension() != r.input.extension() {
+                println!("        {}", ui.dim(&format!("-> .{}", r.output.extension().unwrap_or_default().to_string_lossy())));
             }
         }
         if r.action.writes() && r.output.exists() {
@@ -1087,6 +1174,20 @@ fn ask_target(ui: &Ui, default: usize) -> Result<usize, String> {
         }
         match target_from(&a) {
             Some(t) => return Ok(t),
+            None => println!("  {}", ui.yellow("1, 2 or 3")),
+        }
+    }
+}
+
+fn ask_format(ui: &Ui) -> Option<&'static str> {
+    println!("\nOutput format?");
+    println!("  {}{}  keep the input's format {}", ui.bold("*"), ui.bold("1"), ui.dim("(a .ply stays .ply: biggest, least loss)"));
+    println!("   {}  SOG  {}", ui.bold("2"), ui.dim("PlayCanvas / SuperSplat compressed, roughly 15-20x smaller, lossy"));
+    println!("   {}  SPZ  {}", ui.bold("3"), ui.dim("Niantic compressed, roughly 10x smaller, lossy"));
+    loop {
+        let Some(a) = ask("  [Enter = keep] > ") else { return None };
+        match format_from(&a) {
+            Some(f) => return f,
             None => println!("  {}", ui.yellow("1, 2 or 3")),
         }
     }
@@ -1472,16 +1573,16 @@ mod tests {
 
     #[test]
     fn outputs_are_tagged_and_guarded() {
-        let o = output_for(Path::new(r"D:\s\scan.ply"), &TARGETS[0]);
+        let o = output_for(Path::new(r"D:\s\scan.ply"), &TARGETS[0], None);
         assert_eq!(o, PathBuf::from(r"D:\s\scan_supersplat_vground.ply"));
         assert!(is_output(&o));
-        assert_eq!(output_for(Path::new("a.ksplat"), &TARGETS[2]), PathBuf::from("a_zup_vground.ply"));
+        assert_eq!(output_for(Path::new("a.ksplat"), &TARGETS[2], None), PathBuf::from("a_zup_vground.ply"));
     }
 
     #[test]
     fn colliding_outputs_keep_their_source_extension() {
         let files = [PathBuf::from(r"D:\s\scan.ply"), PathBuf::from(r"D:\s\scan.ksplat"), PathBuf::from(r"D:\s\b.spz")];
-        let o = plan_outputs(&files, &TARGETS[0]);
+        let o = plan_outputs(&files, &TARGETS[0], None);
         assert_eq!(o[0], PathBuf::from(r"D:\s\scan_ply_supersplat_vground.ply"));
         assert_eq!(o[1], PathBuf::from(r"D:\s\scan_ksplat_supersplat_vground.ply"));
         assert_eq!(o[2], PathBuf::from(r"D:\s\b_supersplat_vground.spz"));
@@ -1493,6 +1594,32 @@ mod tests {
         assert_eq!(fx.arg(), "0.000000000,0.000000000,1.000000000");
         assert_eq!(Fixed::axis("-y").arg(), "-y");
         assert!(!Fixed::axis("z").guess && Fixed::axis("z").guessed().guess);
+    }
+
+    #[test]
+    fn supersplat_names_fit_100_chars_and_keep_the_tail() {
+        let long = r"D:\o\2026-11-29-2309_Alpha Bravos Car_(26-20261129T230910Z-1-001)_dataset_2_20261130-170005_edited.ply";
+        let o = output_for(Path::new(long), &TARGETS[0], Some("sog"));
+        let n = o.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(n.chars().count() <= 100, "{} {n}", n.chars().count());
+        assert!(n.ends_with("_20261130-170005_edited_supersplat_vground.sog"), "{n}");
+        assert!(n.chars().next().unwrap().is_alphanumeric());
+        // No cap for the other targets.
+        assert!(output_for(Path::new(long), &TARGETS[2], None).file_name().unwrap().len() > 100);
+        // Two names that trim to the same tail are numbered apart.
+        let a = format!(r"D:\o\A{}.ply", "x".repeat(120));
+        let b = format!(r"D:\o\B{}.ply", "x".repeat(120));
+        let v = plan_outputs(&[PathBuf::from(a), PathBuf::from(b)], &TARGETS[0], None);
+        assert_ne!(v[0], v[1]);
+        assert!(v.iter().all(|p| p.file_name().unwrap().len() <= 100));
+    }
+
+    #[test]
+    fn formats_parse() {
+        assert_eq!(format_from("same"), Some(None));
+        assert_eq!(format_from("SOG"), Some(Some("sog")));
+        assert_eq!(format_from("3"), Some(Some("spz")));
+        assert_eq!(format_from("ksplat"), None);
     }
 
     #[test]

@@ -49,6 +49,18 @@ press Enter on the plan. Output lands beside each input as
 `<name>_supersplat_vground.ply` (or `_yup_` / `_zup_`); originals are never
 touched.
 
+**Smaller files:** after the viewer it asks for an output format. Enter keeps
+the input's format; `2` writes **SOG** (PlayCanvas / SuperSplat compressed) and
+`3` writes **SPZ** (Niantic). Both are lossy and far smaller: the 1.30 GB car
+splat became a 61 MB `.sog`, written and rotated in one gsbox pass (251 s).
+Scripted: `--format sog|spz|spx|ply|same`.
+
+**SuperSplat's 100-character file-name limit:** for the SuperSplat target only,
+the output name is trimmed from the front to fit 100 characters, so the tail
+that tells runs apart (`…_20261130-170005_edited_supersplat_vground.sog`)
+survives. The plan shows the final name and its length. Y-up and Z-up outputs
+keep their full names.
+
 **Put it in Send To**, so you can right-click any splat → Send to → vground:
 
 ```powershell
