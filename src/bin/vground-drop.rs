@@ -715,7 +715,17 @@ fn named(input: &Path, t: &Target, fmt: Option<&str>, extra: &str) -> PathBuf {
             let room = max.saturating_sub(suffix.chars().count());
             let c: Vec<char> = stem.chars().collect();
             if c.len() > room {
-                let tail: String = c[c.len() - room..].iter().collect();
+                let mut cut = c.len() - room;
+                // A cut that lands inside a word or a date (`…9-2309_Alpha`)
+                // leaves a stump: move on to the next `_` or space, if one is
+                // close, so the name starts on a whole word.
+                let sep = |ch: char| ch == '_' || ch == ' ';
+                if cut > 0 && !sep(c[cut - 1]) {
+                    if let Some(k) = c[cut..].iter().take(24).position(|&ch| sep(ch)) {
+                        cut += k;
+                    }
+                }
+                let tail: String = c[cut..].iter().collect();
                 // Do not start a name on punctuation left over from the cut.
                 tail.trim_start_matches(|ch: char| !ch.is_alphanumeric()).to_string()
             } else {
