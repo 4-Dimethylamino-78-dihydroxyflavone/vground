@@ -1,0 +1,1516 @@
+//! vground-drop — drag splats onto it, pick a viewer, get upright copies.
+//!
+//! A front-end for people, not pipelines. It never writes a model itself: every
+//! estimate and every write is a `vground.exe` run (found beside this exe), and
+//! every decision here is read from that run's `--emit-matrix` JSON on stdout.
+//! So the guards that matter — never overwrite the input, never rotate an
+//! output twice, the gsbox convention — live in exactly one place.
+//!
+//! Two ways to turn a file, and the table says which one each file gets:
+//!
+//!   auto   vground estimates the floor (camera poses found beside the file
+//!          settle the up/down sign). Levels a tilted scene. Only offered as
+//!          the default when the estimate passes AGENTS.md §4's gate.
+//!   reuse  another file in the batch shares this one's camera poses and its
+//!          estimate passed: same verified frame, so its floor is borrowed.
+//!   fixed  "this file is Z-up" → an exact 90°/180° axis remap. The rotation
+//!          is exact; the claim behind it is an assumption — the camera-up
+//!          mode or Spirula's convention when the tool proposes it, which is
+//!          why `--yes` never writes a FIXED it guessed.
+
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const USAGE: &str = "\
+vground-drop — put splats upright for the viewer you are about to open
+
+USAGE
+  Drag splat files or folders onto vground-drop.exe (or a shortcut to it),
+  or run it and drag them into the window.
+
+  vground-drop [files or folders…] [options]
+
+OPTIONS
+  -t, --target <v>   supersplat | yup | zup   (default: ask; remembers the last)
+      --yes          write the recommended plan without asking (needs
+                     --target). AUTO and REUSE rows are written; a FIXED
+                     axis the tool guessed is skipped, never written unseen.
+      --dry-run      show the plan, write nothing
+  -h, --help         this
+
+Writes <name>_<target>_vground.<ext> beside each input. Originals are never
+touched. Folders are searched up to four levels deep for .ply .splat .spx
+.spz .sog .ksplat .glb, skipping anything already ending in _vground.
+";
+
+/// A viewer family and the up axis it wants.
+struct Target {
+    id: &'static str,
+    name: &'static str,
+    axis: &'static str,
+    who: &'static str,
+}
+
+const TARGETS: [Target; 3] = [
+    Target {
+        id: "supersplat",
+        name: "SuperSplat",
+        axis: "-y",
+        who: "also PlayCanvas and most 3DGS .ply viewers, which read ply as Y-down",
+    },
+    Target { id: "yup", name: "Y-up", axis: "y", who: "glTF, three.js, dvlt" },
+    Target { id: "zup", name: "Z-up", axis: "z", who: "Blender, CloudCompare, QGIS" },
+];
+
+const EXTS: [&str; 7] = ["ply", "splat", "spx", "spz", "sog", "ksplat", "glb"];
+/// Every vground output name ends with this; mirrors `MARK` in main.rs.
+const MARK: &str = "_vground";
+/// Below this, rewriting the file costs 8-bit requantisation and buys nothing.
+const NOTHING_TO_DO_DEG: f64 = 1.0;
+
+fn main() {
+    let ui = Ui::init();
+    let code = match run(&ui) {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("\n{}", ui.red(&format!("error: {e}")));
+            1
+        }
+    };
+    if ui.owns_console && io::stdin().is_terminal() {
+        // Double-clicked or drag-dropped: Windows made a console just for us
+        // and will close it the instant we exit, taking the report with it.
+        print!("\nPress Enter to close.");
+        let _ = io::stdout().flush();
+        let _ = io::stdin().lock().read_line(&mut String::new());
+    }
+    std::process::exit(code);
+}
+
+struct Opts {
+    inputs: Vec<PathBuf>,
+    target: Option<usize>,
+    yes: bool,
+    dry_run: bool,
+}
+
+fn parse_args() -> Result<Opts, String> {
+    let mut o = Opts { inputs: vec![], target: None, yes: false, dry_run: false };
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            "-t" | "--target" => {
+                let v = argv.get(i + 1).ok_or("--target needs a value")?;
+                o.target = Some(
+                    target_from(v)
+                        .ok_or_else(|| format!("--target must be supersplat, yup or zup, got `{v}`"))?,
+                );
+                i += 1;
+            }
+            "--yes" => o.yes = true,
+            "--dry-run" => o.dry_run = true,
+            s if s.starts_with("--") => return Err(format!("unknown option `{s}` (try --help)")),
+            s => o.inputs.push(PathBuf::from(s)),
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+fn target_from(s: &str) -> Option<usize> {
+    match s.trim().to_lowercase().as_str() {
+        "1" | "supersplat" | "ss" | "playcanvas" | "-y" => Some(0),
+        "2" | "yup" | "y-up" | "y" | "gltf" | "threejs" => Some(1),
+        "3" | "zup" | "z-up" | "z" | "blender" | "cloudcompare" => Some(2),
+        _ => None,
+    }
+}
+
+fn run(ui: &Ui) -> Result<(), String> {
+    let o = parse_args()?;
+    if o.yes && o.target.is_none() {
+        // A remembered interactive choice is not a decision a script made.
+        return Err("--yes needs --target supersplat|yup|zup".into());
+    }
+    let vground = find_vground()?;
+    println!("{}", ui.bold("vground-drop — upright splats for your viewer"));
+
+    // ── files ────────────────────────────────────────────────────────────────
+    let mut raw = o.inputs.clone();
+    if raw.is_empty() {
+        raw = ask_for_drops(ui)?;
+    }
+    let files = expand(&raw, ui);
+    if files.is_empty() {
+        return Err("no splat files found (.ply .splat .spx .spz .sog .ksplat .glb)".into());
+    }
+
+    // ── target ───────────────────────────────────────────────────────────────
+    let t = match o.target {
+        Some(t) => t,
+        None => ask_target(ui, load_last_target().unwrap_or(0))?,
+    };
+    let target = &TARGETS[t];
+    save_last_target(t);
+    println!(
+        "\nTarget: {} (up = {}) — {}",
+        ui.bold(target.name),
+        target.axis,
+        target.who
+    );
+
+    // ── probe: one vground dry run per file, ~1 s each for ply ──────────────
+    println!("\nEstimating ({} file{}) …", files.len(), if files.len() == 1 { "" } else { "s" });
+    let outputs = plan_outputs(&files, target);
+    let mut rows: Vec<Row> = Vec::new();
+    for (k, (f, out)) in files.iter().zip(outputs).enumerate() {
+        print!("  [{}/{}] {} ", k + 1, files.len(), short_name(f, 56));
+        let _ = io::stdout().flush();
+        let probe = probe(&vground, f, &out, target.axis);
+        let row = Row::new(f.clone(), out, probe, target);
+        println!("{}", ui.dim(&format!("{:.1}s", row.probe_secs)));
+        rows.push(row);
+    }
+    link_siblings(&mut rows, target);
+    if o.yes {
+        for r in rows.iter_mut() {
+            if matches!(&r.action, Action::Fixed(fx) if fx.guess) {
+                r.action = Action::Skip;
+                r.why = format!("--yes skips a guessed axis — {}", r.why);
+            }
+        }
+    }
+
+    // ── plan ─────────────────────────────────────────────────────────────────
+    loop {
+        print_plan(ui, &rows, target);
+        let n = rows.iter().filter(|r| r.action.writes()).count();
+        if n == 0 {
+            println!("\nNothing to write.");
+            if o.yes || o.dry_run || !io::stdin().is_terminal() {
+                return Ok(());
+            }
+        }
+        if o.dry_run {
+            println!("\n--dry-run: nothing written.");
+            return Ok(());
+        }
+        if o.yes {
+            break;
+        }
+        let prompt = if n > 0 {
+            format!(
+                "\n{} write {n} file{}   {} change a file   {} quit  > ",
+                ui.bold("[Enter]"),
+                if n == 1 { "" } else { "s" },
+                ui.bold("[number]"),
+                ui.bold("[q]")
+            )
+        } else {
+            format!("\n{} change a file   {} quit  > ", ui.bold("[number]"), ui.bold("[q]"))
+        };
+        let Some(ans) = ask(&prompt) else { return Ok(()) }; // EOF: never write unasked
+        let ans = ans.trim().to_lowercase();
+        if ans.is_empty() && n > 0 {
+            break;
+        }
+        if ans == "q" || ans == "quit" {
+            return Ok(());
+        }
+        match ans.parse::<usize>() {
+            Ok(k) if k >= 1 && k <= rows.len() => {
+                edit_row(ui, &mut rows[k - 1], target);
+                refresh_reuse(&mut rows, target);
+            }
+            _ => println!("  {}", ui.yellow("type a file number from the table, Enter, or q")),
+        }
+    }
+
+    // ── write ────────────────────────────────────────────────────────────────
+    let todo: Vec<usize> = (0..rows.len()).filter(|&k| rows[k].action.writes()).collect();
+    println!();
+    let mut written: Vec<PathBuf> = Vec::new();
+    let mut failed = 0;
+    for (j, &k) in todo.iter().enumerate() {
+        let r = &rows[k];
+        let label = format!("  [{}/{}] {}", j + 1, todo.len(), short_name(&r.output, 60));
+        match write_one(ui, &vground, r, target, &label) {
+            Ok(secs) => {
+                let size = std::fs::metadata(&r.output).map(|m| m.len()).unwrap_or(0);
+                println!(
+                    "\r{label}  {}  {}{}",
+                    ui.green("done"),
+                    ui.dim(&format!("{secs:.0}s, {}", human_bytes(size))),
+                    ui.eol()
+                );
+                written.push(r.output.clone());
+            }
+            Err(e) => {
+                failed += 1;
+                println!("\r{label}  {}{}", ui.red("FAILED"), ui.eol());
+                for line in e.lines().filter(|l| !l.trim().is_empty()).take(6) {
+                    println!("      {}", ui.dim(line));
+                }
+            }
+        }
+    }
+
+    println!(
+        "\n{} written{}.",
+        written.len(),
+        if failed > 0 { format!(", {} failed", failed) } else { String::new() }
+    );
+    for w in &written {
+        println!("  {}", w.display());
+    }
+    if let Some(first) = written.first() {
+        if io::stdin().is_terminal() && !o.yes {
+            if let Some(a) = ask(&format!("\n{} open the folder   {} done  > ", ui.bold("[o]"), ui.bold("[Enter]"))) {
+                if a.trim().eq_ignore_ascii_case("o") {
+                    reveal(first);
+                }
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(format!("{failed} file(s) failed to write"));
+    }
+    Ok(())
+}
+
+// ─── what each file gets ─────────────────────────────────────────────────────
+
+#[derive(Clone, PartialEq)]
+enum Action {
+    /// vground estimates; `flip` inverts its sign.
+    Auto { flip: bool },
+    /// The input's up is exactly this direction (`--assume-up`).
+    Fixed(Fixed),
+    Skip,
+}
+
+impl Action {
+    fn writes(&self) -> bool {
+        !matches!(self, Action::Skip)
+    }
+}
+
+/// A stated up direction: a coordinate axis, or a vector borrowed from a
+/// sibling model's passing estimate.
+#[derive(Clone, PartialEq)]
+struct Fixed {
+    up: [f64; 3],
+    /// `z`, `-y`, … or `#2's floor`.
+    name: String,
+    /// Set by `Fixed::axis` only — never inferred from the components, so a
+    /// borrowed vector that happens to be exactly `[0,0,1]` is still passed as
+    /// numbers and its label never reaches `--assume-up`.
+    axis: bool,
+    /// The row whose estimate this borrows (REUSE).
+    donor: Option<usize>,
+    /// Proposed by the tool rather than chosen by the user or borrowed from
+    /// a passing sibling: shown as the default, never written by `--yes`.
+    guess: bool,
+}
+
+impl Fixed {
+    fn axis(a: &str) -> Fixed {
+        let (i, neg) = axis_index(a);
+        let mut up = [0.0; 3];
+        up[i] = if neg { -1.0 } else { 1.0 };
+        Fixed { up, name: a.to_string(), axis: true, donor: None, guess: false }
+    }
+    fn guessed(mut self) -> Fixed {
+        self.guess = true;
+        self
+    }
+    fn is_axis(&self) -> bool {
+        self.axis
+    }
+    /// The `--assume-up` value. Full precision for a vector, so the write
+    /// reproduces the sibling's rotation rather than a rounded cousin of it.
+    fn arg(&self) -> String {
+        if self.is_axis() {
+            self.name.clone()
+        } else {
+            format!("{:.9},{:.9},{:.9}", self.up[0], self.up[1], self.up[2])
+        }
+    }
+    /// Degrees of rotation to reach `t`'s up.
+    fn turn(&self, t: &Target) -> f64 {
+        let tgt = Fixed::axis(t.axis).up;
+        let d = self.up[0] * tgt[0] + self.up[1] * tgt[1] + self.up[2] * tgt[2];
+        d.clamp(-1.0, 1.0).acos().to_degrees()
+    }
+}
+
+/// What a vground dry run said about one file, reduced to what the plan needs.
+#[derive(Default)]
+struct Probe {
+    error: Option<String>,
+    angle: f64,
+    up: [f64; 3],
+    sign_source: String,
+    sign_method: String,
+    sign_conf: f64,
+    margin: f64,
+    manhattan: bool,
+    has_prior: bool,
+    refined_deg: f64,
+    cameras: bool,
+    /// Where the poses came from; models sharing it (and passing the frame
+    /// check against it) share a world frame.
+    cam_path: Option<String>,
+    frame_ok: bool,
+    /// Camera-up mode, when poses were read and matched the splat.
+    mode: Option<([f64; 3], f64)>,
+    /// Camera centres sit outside the scene's height range: a survey, where
+    /// camera orientation says nothing about gravity (main.rs `aerial`).
+    aerial: bool,
+    /// The frame check had COLMAP points3D to test against — the strong
+    /// version. A bare transforms.json only gets a loose bounding-box test.
+    points_backed: bool,
+    horiz_frac: f64,
+    spirula: bool,
+    cone_edge: bool,
+    usable_pct: Option<f64>,
+    /// vground printed its own "flat enough" warning: the gate keys on that
+    /// rather than on the rounded percentage.
+    flat_warn: bool,
+}
+
+struct Row {
+    input: PathBuf,
+    output: PathBuf,
+    probe: Probe,
+    probe_secs: f64,
+    good: bool,
+    reasons: Vec<String>,
+    /// A fixed direction worth proposing when auto does not pass, and why.
+    suggestion: Option<(Fixed, String)>,
+    action: Action,
+    /// Why the current action was chosen, one line.
+    why: String,
+}
+
+impl Row {
+    fn new(input: PathBuf, output: PathBuf, (probe, probe_secs): (Probe, f64), t: &Target) -> Row {
+        let mut r = Row {
+            input,
+            output,
+            probe,
+            probe_secs,
+            good: false,
+            reasons: vec![],
+            suggestion: None,
+            action: Action::Skip,
+            why: String::new(),
+        };
+        r.assess(t);
+        r
+    }
+
+    /// AGENTS.md §4's gate, applied to one dry run. `good` means vground's own
+    /// answer may be written without a human look; anything else says why not.
+    fn assess(&mut self, t: &Target) {
+        let p = &self.probe;
+        if let Some(e) = &p.error {
+            self.why = format!("vground failed on it: {e}");
+            return;
+        }
+        let mut why_not = Vec::new();
+        if p.cameras && !p.frame_ok {
+            why_not.push("camera poses were found but do not match this splat, so they were ignored".into());
+        }
+        if p.cone_edge {
+            why_not.push("no floor lies within 30° of the camera-up direction (under-trained or tilted capture)".into());
+        }
+        if p.sign_source == "cues" {
+            why_not.push("up vs down rests on weak geometric cues — no usable camera poses decided it".into());
+        }
+        if p.manhattan && !p.has_prior {
+            why_not.push("walls and floor score alike, so the chosen 'floor' may be a wall".into());
+        }
+        if p.has_prior && p.refined_deg > 20.0 {
+            why_not.push(format!("the floor sits {:.0}° from the camera-up direction", p.refined_deg));
+        }
+        if !p.has_prior && p.margin < 0.15 && !p.manhattan {
+            why_not.push(format!("a different axis scores nearly as well (margin {:.0}%)", p.margin * 100.0));
+        }
+        if p.sign_conf < 0.35 && p.sign_source != "cues" {
+            why_not.push(format!("the camera-up cluster is weak (contrast {:.2})", p.sign_conf));
+        }
+        if p.flat_warn {
+            why_not.push(format!(
+                "only {}% of splats are flat enough to show a surface direction",
+                p.usable_pct.map(|u| format!("{u:.0}")).unwrap_or_else(|| "a few".into())
+            ));
+        }
+        if !(0.05..=0.95).contains(&p.horiz_frac) {
+            why_not.push(format!(
+                "the scene is almost all {} surfaces, which leaves the estimate little to read",
+                if p.horiz_frac < 0.05 { "vertical" } else { "flat" }
+            ));
+        }
+        self.good = why_not.is_empty();
+        self.reasons = why_not;
+
+        // A fixed-axis fallback: the camera-up mode snapped to the nearest
+        // axis — what the photographer held as up, which needs no floor. Then
+        // Spirula's documented Z-up. Never the estimate itself: that is the
+        // thing in doubt. `link_siblings` may replace this with something
+        // better once every file has been probed.
+        //
+        // Both are guesses, and both need the poses to have matched this
+        // splat: a frame-check failure means the file is not in the dataset's
+        // frame (a hand-rotated export, say), so Spirula's axis says nothing
+        // about it. On a survey the camera-up mode is a horizontal image-up
+        // and would lay the model on its side.
+        self.suggestion = match p.mode {
+            Some((d, contrast)) if contrast >= 0.3 && p.frame_ok && !p.aerial => {
+                let (axis, off) = nearest_axis(d);
+                (off <= 30.0).then(|| {
+                    (Fixed::axis(axis).guessed(), format!("assuming {axis}-up: the cameras were mostly held that way ({off:.0}° off)"))
+                })
+            }
+            _ => None,
+        }
+        .or_else(|| {
+            (p.spirula && p.cameras && p.frame_ok && !p.aerial).then(|| {
+                (Fixed::axis("z").guessed(), "assuming z-up: Spirula aligns Z with the mean camera-up, not with gravity".to_string())
+            })
+        });
+        self.default_action(t);
+    }
+
+    fn default_action(&mut self, t: &Target) {
+        let p = &self.probe;
+        if p.error.is_some() {
+            self.action = Action::Skip;
+            return;
+        }
+        if self.good {
+            if p.angle < NOTHING_TO_DO_DEG {
+                self.action = Action::Skip;
+                self.why = format!("already {}-up to within {:.1}° — nothing to do", t.axis, p.angle);
+            } else {
+                self.action = Action::Auto { flip: false };
+                self.why = format!("auto: {}", source_words(p));
+            }
+            return;
+        }
+        match &self.suggestion {
+            Some((fx, why)) => {
+                if fx.turn(t) < NOTHING_TO_DO_DEG {
+                    self.action = Action::Skip;
+                    self.why = format!("{why}, which is already {}-up — nothing to do", t.axis);
+                } else {
+                    self.action = Action::Fixed(fx.clone());
+                    self.why = format!("{}: {why}", if fx.is_axis() { "fixed" } else { "reuse" });
+                }
+            }
+            None => {
+                self.action = Action::Skip;
+                self.why = "skipped: no safe fallback — press its number to choose".into();
+            }
+        }
+    }
+}
+
+/// Models trained from the same poses, each passing the frame check against
+/// them, share one world frame — so a floor one of them found answers for the
+/// others. The Spirula case: several training runs of one dataset, plus copies
+/// cropped in SuperSplat, where an under-trained run cannot find its own floor.
+/// Runs after every file is probed, because it needs them all.
+fn link_siblings(rows: &mut [Row], t: &Target) {
+    // Only a points3D-backed frame check is strong enough to call two models
+    // one frame; a bare transforms.json passes on a loose bounding box.
+    let key = |r: &Row| {
+        r.probe.cam_path.as_ref().filter(|_| r.probe.frame_ok && r.probe.points_backed).map(|p| p.to_lowercase())
+    };
+    for k in 0..rows.len() {
+        if rows[k].good || rows[k].probe.error.is_some() {
+            continue;
+        }
+        let Some(mine) = key(&rows[k]) else { continue };
+        let donors: Vec<usize> =
+            (0..rows.len()).filter(|&d| d != k && rows[d].good && key(&rows[d]).as_ref() == Some(&mine)).collect();
+        let Some(d) = pick_donor(rows, &donors) else { continue };
+        // Siblings that passed but disagree say how far the estimate itself
+        // wanders on this scene; above 10° the borrowed floor is not a floor.
+        let spread = donors.iter().map(|&o| angle_between(rows[o].probe.up, rows[d].probe.up)).fold(0.0, f64::max);
+        if spread > 10.0 {
+            continue;
+        }
+        let agree = if donors.len() > 1 {
+            format!("; the {} passing siblings agree within {spread:.1}°", donors.len())
+        } else {
+            String::new()
+        };
+        rows[k].suggestion = Some((
+            Fixed { up: rows[d].probe.up, name: format!("#{}'s floor", d + 1), axis: false, donor: Some(d), guess: false },
+            format!("same camera poses as #{}, which passed — reusing its floor{agree}", d + 1),
+        ));
+        rows[k].default_action(t);
+    }
+}
+
+/// After the user edits a row, keep every REUSE that borrows from it honest:
+/// a flipped donor flips the borrowed vector; a donor the user overrode with
+/// a stated axis no longer vouches for its estimate, so the borrower falls
+/// back and says so. Skipping a donor only declines its *write* — its
+/// estimate still stands and is still lent.
+fn refresh_reuse(rows: &mut [Row], t: &Target) {
+    for k in 0..rows.len() {
+        let Action::Fixed(fx) = &rows[k].action else { continue };
+        let Some(d) = fx.donor else { continue };
+        let lend = match rows[d].action {
+            Action::Auto { flip } => Some(flip),
+            Action::Skip if rows[d].good => Some(false),
+            _ => None,
+        };
+        match lend {
+            Some(flip) => {
+                let u = rows[d].probe.up;
+                let up = if flip { [-u[0], -u[1], -u[2]] } else { u };
+                if let Action::Fixed(fx) = &mut rows[k].action {
+                    if fx.up != up {
+                        fx.up = up;
+                        rows[k].why = format!("reuse: #{}'s floor, flipped as you flipped #{}", d + 1, d + 1);
+                    }
+                }
+            }
+            _ => {
+                rows[k].suggestion = None;
+                rows[k].assess(t);
+                rows[k].why = format!("{} (#{} no longer lends its floor)", rows[k].why, d + 1);
+            }
+        }
+    }
+}
+
+/// Which passing sibling lends its floor, when several share the poses.
+///
+/// They can disagree by a few degrees — on the car capture, a full run and a
+/// SuperSplat crop of it landed 5.8° apart — so this is a judgement call. The
+/// default takes the biggest file on disk: the least cropped, usually the most
+/// trained, so the one with the most floor in it.
+fn pick_donor(rows: &[Row], donors: &[usize]) -> Option<usize> {
+    donors.iter().copied().max_by_key(|&d| std::fs::metadata(&rows[d].input).map(|m| m.len()).unwrap_or(0))
+}
+
+fn angle_between(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    d.clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+fn source_words(p: &Probe) -> String {
+    match (p.sign_source.as_str(), p.sign_method.as_str()) {
+        ("cameras", "orientation") => "floor found near the camera-up direction; up/down from how the camera was held".into(),
+        ("cameras", "centres") => "up/down from camera height (aerial)".into(),
+        ("cameras", _) => "camera poses decided up/down".into(),
+        ("hint", _) => "from a hint".into(),
+        _ => "geometry only — up/down UNCONFIRMED".into(),
+    }
+}
+
+/// `(signed axis name, degrees off)` for the coordinate axis nearest `d`.
+fn nearest_axis(d: [f64; 3]) -> (&'static str, f64) {
+    let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
+    let mut best = (0usize, 0.0f64);
+    for (k, v) in d.iter().enumerate() {
+        if v.abs() > best.1.abs() {
+            best = (k, *v);
+        }
+    }
+    let names = [["x", "-x"], ["y", "-y"], ["z", "-z"]];
+    let axis = names[best.0][(best.1 < 0.0) as usize];
+    let off = (best.1.abs() / n).clamp(0.0, 1.0).acos().to_degrees();
+    (axis, off)
+}
+
+/// Rotation angle between two signed axes: 0, 90 or 180.
+fn fixed_angle(a: &str, b: &str) -> f64 {
+    let (ia, sa) = axis_index(a);
+    let (ib, sb) = axis_index(b);
+    if ia != ib {
+        90.0
+    } else if sa == sb {
+        0.0
+    } else {
+        180.0
+    }
+}
+
+fn axis_index(a: &str) -> (usize, bool) {
+    let neg = a.starts_with('-');
+    let i = match a.trim_start_matches(['-', '+']) {
+        "x" => 0,
+        "y" => 1,
+        _ => 2,
+    };
+    (i, neg)
+}
+
+fn output_for(input: &Path, t: &Target) -> PathBuf {
+    let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = input.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    // gsbox cannot write ksplat; ply is the lossless choice.
+    let ext = if ext == "ksplat" { "ply".to_string() } else { ext };
+    input.with_file_name(format!("{stem}_{}{MARK}.{ext}", t.id))
+}
+
+/// Output paths for a batch, made unique: two inputs that would map onto one
+/// file (`scan.ply` and `scan.ksplat` both → `.ply`) keep their source
+/// extension in the name instead of overwriting each other.
+fn plan_outputs(files: &[PathBuf], t: &Target) -> Vec<PathBuf> {
+    let naive: Vec<PathBuf> = files.iter().map(|f| output_for(f, t)).collect();
+    let mut outs = naive.clone();
+    for k in 0..outs.len() {
+        // Judged against the unrenamed list, so every member of a clash is
+        // renamed, not all but the last.
+        let clash =
+            (0..naive.len()).any(|o| o != k && naive[o].to_string_lossy().eq_ignore_ascii_case(&naive[k].to_string_lossy()));
+        if clash {
+            let f = &files[k];
+            let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let src = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let ext = outs[k].extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+            outs[k] = f.with_file_name(format!("{stem}_{src}_{}{MARK}.{ext}", t.id));
+        }
+    }
+    outs
+}
+
+// ─── talking to vground.exe ──────────────────────────────────────────────────
+
+fn find_vground() -> Result<PathBuf, String> {
+    let me = std::env::current_exe().map_err(|e| format!("cannot locate myself: {e}"))?;
+    let dir = me.parent().ok_or("cannot locate my folder")?;
+    let p = dir.join(format!("vground{}", std::env::consts::EXE_SUFFIX));
+    if p.is_file() {
+        Ok(p)
+    } else {
+        Err(format!("vground{} must sit beside vground-drop, in {}", std::env::consts::EXE_SUFFIX, dir.display()))
+    }
+}
+
+fn probe(vground: &Path, f: &Path, output: &Path, axis: &str) -> (Probe, f64) {
+    let t0 = Instant::now();
+    // The same -o the write will use, so the dry run checks the conversion
+    // that will actually happen (a .ksplat input is written as .ply).
+    let out = Command::new(vground)
+        .arg(f)
+        .arg("-o")
+        .arg(output)
+        .args(["--dry-run", "--emit-matrix", "--up-axis", axis])
+        .stdin(Stdio::null())
+        .output();
+    let secs = t0.elapsed().as_secs_f64();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => return (Probe { error: Some(format!("could not run vground: {e}")), ..Default::default() }, secs),
+    };
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() {
+        let msg = err
+            .lines()
+            .rev()
+            .find_map(|l| l.split_once("error: ").map(|(_, m)| m.to_string()))
+            .unwrap_or_else(|| err.trim().to_string());
+        return (Probe { error: Some(msg), ..Default::default() }, secs);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let j = match json::parse(text.trim()) {
+        Ok(j) => j,
+        Err(e) => return (Probe { error: Some(format!("unreadable vground output ({e})")), ..Default::default() }, secs),
+    };
+    let num = |v: Option<&json::J>| v.and_then(|x| x.num()).unwrap_or(0.0);
+    let vec3 = |v: Option<&json::J>| -> Option<[f64; 3]> {
+        let a = v?.arr()?;
+        Some([a.first()?.num()?, a.get(1)?.num()?, a.get(2)?.num()?])
+    };
+    let sign = j.get("sign");
+    let prior = j.get("prior").filter(|p| !p.is_null());
+    let cams = j.get("cameras").filter(|c| !c.is_null());
+    let frame_ok = cams.and_then(|c| c.get("frame_ok")).and_then(|b| b.bool()).unwrap_or(false);
+    let mode = cams
+        .filter(|_| frame_ok)
+        .and_then(|c| c.get("mode"))
+        .filter(|m| !m.is_null())
+        .and_then(|m| Some((vec3(m.get("dir"))?, num(m.get("contrast")))));
+    let p = Probe {
+        error: None,
+        angle: num(j.get("angle_deg")),
+        up: vec3(j.get("up")).unwrap_or([0.0; 3]),
+        sign_source: sign.and_then(|s| s.get("source")).and_then(|s| s.str()).unwrap_or("").to_string(),
+        sign_method: sign.and_then(|s| s.get("method")).and_then(|s| s.str()).unwrap_or("").to_string(),
+        sign_conf: num(sign.and_then(|s| s.get("confidence"))),
+        margin: num(j.get("margin")),
+        manhattan: j.get("manhattan").and_then(|b| b.bool()).unwrap_or(false),
+        has_prior: prior.is_some(),
+        refined_deg: num(prior.and_then(|p| p.get("refined_deg"))),
+        cameras: cams.is_some(),
+        cam_path: cams.and_then(|c| c.get("path")).and_then(|s| s.str()).map(str::to_string),
+        frame_ok,
+        mode,
+        aerial: cams.and_then(|c| c.get("aerial")).and_then(|b| b.bool()).unwrap_or(false),
+        // main.rs reports near = 0 exactly when there were no points3D.
+        points_backed: num(cams.and_then(|c| c.get("near"))) > 0.0,
+        horiz_frac: j.get("horiz_frac").and_then(|x| x.num()).unwrap_or(0.5),
+        flat_warn: err.contains("flat enough to carry a normal"),
+        // stderr is diagnostics, never the answer: these two only shape the
+        // explanation and the fallback suggestion, not whether auto passes.
+        spirula: err.contains("via Spirula"),
+        cone_edge: err.contains("edge of its"),
+        usable_pct: err
+            .split_once("sampled ")
+            .and_then(|(_, r)| r.split_once("% usable"))
+            .and_then(|(l, _)| l.rsplit(", ").next()?.trim().parse().ok()),
+    };
+    (p, secs)
+}
+
+fn write_one(ui: &Ui, vground: &Path, r: &Row, t: &Target, label: &str) -> Result<f64, String> {
+    // Write beside the target under a temporary name and rename on success: a
+    // failed or interrupted gsbox run must not leave a truncated file under
+    // the real name, nor destroy a good output from an earlier run.
+    let ext = r.output.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = r.output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let partial = r.output.with_file_name(format!("{stem}.partial.{ext}"));
+    let mut cmd = Command::new(vground);
+    cmd.arg(&r.input).arg("-o").arg(&partial).args(["--up-axis", t.axis]);
+    match &r.action {
+        Action::Auto { flip } => {
+            if *flip {
+                cmd.arg("--flip");
+            }
+        }
+        Action::Fixed(fx) => {
+            cmd.arg("--assume-up").arg(fx.arg());
+        }
+        Action::Skip => unreachable!(),
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run vground: {e}"))?;
+    // Drain stderr on its own thread so a chatty child can never block on a
+    // full pipe while we sit in the progress loop.
+    let mut pipe = child.stderr.take().ok_or("no stderr pipe")?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = pipe.read_to_string(&mut s);
+        s
+    });
+    let t0 = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break s;
+        }
+        print!("\r{label}  {}{}", ui.dim(&format!("writing… {:.0}s", t0.elapsed().as_secs_f64())), ui.eol());
+        let _ = io::stdout().flush();
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    let err = reader.join().unwrap_or_default();
+    if !status.success() {
+        let _ = std::fs::remove_file(&partial);
+        return Err(err);
+    }
+    if let Err(e) = std::fs::rename(&partial, &r.output) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("wrote the file but could not rename it into place: {e}"));
+    }
+    Ok(t0.elapsed().as_secs_f64())
+}
+
+// ─── the plan table ──────────────────────────────────────────────────────────
+
+fn print_plan(ui: &Ui, rows: &[Row], t: &Target) {
+    println!("\n{}", ui.bold(&format!("Plan — {} ({}-up)", t.name, t.axis)));
+    if rows.iter().any(|r| r.action.writes() && r.output.extension().is_some_and(|e| e.eq_ignore_ascii_case("ply"))) {
+        println!(
+            "{}",
+            ui.dim("Note: gsbox re-encodes through an 8-bit splat model (orientation ~0.9° median, colour/SH 8-bit);\n      positions and scales stay exact. Keep the originals as masters.")
+        );
+    }
+    for (k, r) in rows.iter().enumerate() {
+        let size = std::fs::metadata(&r.input).map(|m| m.len()).unwrap_or(0);
+        let (tag, detail) = match &r.action {
+            Action::Auto { flip } => (
+                ui.green(" AUTO "),
+                format!("turn {:.1}°{}", r.probe.angle, if *flip { ", then flipped" } else { "" }),
+            ),
+            Action::Fixed(fx) if fx.is_axis() => (
+                ui.cyan(" FIXED"),
+                format!("{}-up → {}-up, exact {:.0}°", fx.name, t.axis, fx.turn(t)),
+            ),
+            Action::Fixed(fx) => (ui.cyan(" REUSE"), format!("{} → {}-up, turn {:.1}°", fx.name, t.axis, fx.turn(t))),
+            Action::Skip if r.probe.error.is_some() => (ui.red(" ERROR"), String::new()),
+            Action::Skip => (ui.dim(" SKIP "), String::new()),
+        };
+        println!(
+            "\n {:>2}  {tag}  {}  {}  {}",
+            k + 1,
+            short_name(&r.input, 52),
+            ui.dim(&human_bytes(size)),
+            detail
+        );
+        println!("        {}", ui.dim(&r.why));
+        if !r.good && r.probe.error.is_none() {
+            let head = if matches!(r.action, Action::Auto { .. }) {
+                "auto chosen by hand despite:".to_string()
+            } else {
+                format!("auto not trusted here (it would turn {:.1}°):", r.probe.angle)
+            };
+            println!("        {}", ui.yellow(&head));
+            for why in &r.reasons {
+                println!("          {}", ui.yellow(&format!("- {why}")));
+            }
+        } else if let (Action::Auto { .. }, true) = (&r.action, r.good) {
+            let (axis, off) = nearest_axis(r.probe.up);
+            if off >= 0.5 {
+                println!(
+                    "        {}",
+                    ui.dim(&format!("levels a {off:.1}° tilt that a plain {axis}-up remap would leave in"))
+                );
+            }
+        }
+        if r.action.writes() && r.output.exists() {
+            println!("        {}", ui.yellow(&format!("will overwrite {}", short_name(&r.output, 60))));
+        }
+    }
+}
+
+fn edit_row(ui: &Ui, r: &mut Row, t: &Target) {
+    println!("\n  {}", ui.bold(&short_name(&r.input, 70)));
+    if r.probe.error.is_some() {
+        println!("  {}", ui.red("vground could not read this file; it can only be skipped."));
+        return;
+    }
+    println!("    {}  auto ({:.1}° turn{})", ui.bold("a"), r.probe.angle, if r.good { "" } else { ", not trusted" });
+    println!("    {}  auto, upside-down fixed (--flip)", ui.bold("f"));
+    println!("    {}  the file is Z-up        (Spirula, Blender, CloudCompare)", ui.bold("z"));
+    println!("    {}  the file is Y-up        (glTF, three.js)", ui.bold("y"));
+    println!("   {}  the file is Y-down      (raw COLMAP / INRIA 3DGS output)", ui.bold("-y"));
+    println!("   {}  the file is Z-down", ui.bold("-z"));
+    let reuse = r.suggestion.as_ref().filter(|(fx, _)| !fx.is_axis()).cloned();
+    if let Some((fx, _)) = &reuse {
+        println!("    {}  reuse {} ({:.1}° turn)", ui.bold("r"), fx.name, fx.turn(t));
+    }
+    println!("    {}  skip", ui.bold("s"));
+    let Some(a) = ask("  > ") else { return };
+    let a = a.trim().to_lowercase();
+    let fixed = |axis: &str, r: &mut Row| {
+        r.action = Action::Fixed(Fixed::axis(axis));
+        r.why = format!("fixed: you said the file is {axis}-up");
+        if fixed_angle(axis, t.axis) < NOTHING_TO_DO_DEG {
+            r.why.push_str(&format!(" — already {}-up, so this rewrite changes nothing but quality", t.axis));
+        }
+    };
+    match a.as_str() {
+        "r" if reuse.is_some() => {
+            let (fx, why) = reuse.unwrap();
+            r.action = Action::Fixed(fx);
+            r.why = format!("fixed: {why}");
+        }
+        "a" => {
+            r.action = Action::Auto { flip: false };
+            r.why = format!("auto: {}", source_words(&r.probe));
+        }
+        "f" => {
+            r.action = Action::Auto { flip: true };
+            r.why = "auto, flipped by you".into();
+        }
+        "z" => fixed("z", r),
+        "y" => fixed("y", r),
+        "-y" => fixed("-y", r),
+        "-z" => fixed("-z", r),
+        "x" => fixed("x", r),
+        "-x" => fixed("-x", r),
+        "s" => {
+            r.action = Action::Skip;
+            r.why = "skipped by you".into();
+        }
+        _ => println!("  {}", ui.yellow("unchanged")),
+    }
+}
+
+// ─── input gathering ─────────────────────────────────────────────────────────
+
+fn ask_for_drops(ui: &Ui) -> Result<Vec<PathBuf>, String> {
+    if !io::stdin().is_terminal() {
+        return Err("no files given (try --help)".into());
+    }
+    println!(
+        "\nDrag splat files or folders into this window and press Enter.\n{}",
+        ui.dim("(more drops add to the list; an empty Enter starts)")
+    );
+    let mut all = Vec::new();
+    loop {
+        let Some(line) = ask("> ") else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            if all.is_empty() {
+                continue;
+            }
+            break;
+        }
+        let got = split_drop(line);
+        let mut added = 0;
+        for p in got {
+            if p.exists() {
+                all.push(p);
+                added += 1;
+            } else {
+                println!("  {}", ui.yellow(&format!("not found: {}", p.display())));
+            }
+        }
+        if added > 0 {
+            println!("  {}", ui.dim(&format!("{} item(s) queued — drop more or press Enter", all.len())));
+        }
+    }
+    Ok(all)
+}
+
+/// Split a dropped/pasted line into paths. Explorer quotes paths containing
+/// spaces and leaves others bare; several drops arrive space-separated. A bare
+/// unquoted path with spaces is caught by trying the whole line as one path.
+fn split_drop(line: &str) -> Vec<PathBuf> {
+    let whole = line.trim().trim_matches(|c| c == '"' || c == '\'');
+    if Path::new(whole).exists() {
+        return vec![PathBuf::from(whole)];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_tok = false;
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c.is_whitespace() => {
+                if in_tok {
+                    out.push(PathBuf::from(std::mem::take(&mut cur)));
+                    in_tok = false;
+                }
+            }
+            None if (c == '"' || c == '\'') && !in_tok => {
+                quote = Some(c);
+                in_tok = true;
+            }
+            None => {
+                cur.push(c);
+                in_tok = true;
+            }
+        }
+    }
+    if in_tok {
+        out.push(PathBuf::from(cur));
+    }
+    // PowerShell drops arrive as `& 'path'`.
+    out.retain(|p| p.as_os_str() != "&");
+    out
+}
+
+fn is_splat(p: &Path) -> bool {
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    EXTS.contains(&ext.as_str())
+}
+
+fn is_output(p: &Path) -> bool {
+    p.file_stem().map(|s| s.to_string_lossy().to_lowercase().ends_with(MARK)).unwrap_or(false)
+}
+
+fn expand(raw: &[PathBuf], ui: &Ui) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in raw {
+        if p.is_dir() {
+            let before = out.len();
+            walk(p, 4, &mut out);
+            if out.len() == before {
+                println!("  {}", ui.yellow(&format!("no splats in {}", p.display())));
+            }
+        } else if p.is_file() {
+            if !is_splat(p) {
+                println!("  {}", ui.yellow(&format!("not a splat format, skipped: {}", short_name(p, 60))));
+            } else if is_output(p) {
+                println!("  {}", ui.yellow(&format!("already a vground output, skipped: {}", short_name(p, 60))));
+            } else {
+                out.push(p.clone());
+            }
+        } else {
+            println!("  {}", ui.yellow(&format!("not found: {}", p.display())));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.to_string_lossy().to_lowercase()));
+    out
+}
+
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            if depth > 0 {
+                walk(&p, depth - 1, out);
+            }
+        } else if is_splat(&p) && !is_output(&p) {
+            out.push(p);
+        }
+    }
+}
+
+fn ask_target(ui: &Ui, default: usize) -> Result<usize, String> {
+    println!("\nWhich viewer are you opening next?");
+    for (k, t) in TARGETS.iter().enumerate() {
+        let mark = if k == default { ui.bold("*") } else { " ".into() };
+        println!("  {mark}{}  {:<11} {}", ui.bold(&(k + 1).to_string()), t.name, ui.dim(t.who));
+    }
+    loop {
+        let Some(a) = ask(&format!("  [Enter = {}] > ", TARGETS[default].name)) else {
+            return Ok(default);
+        };
+        if a.trim().is_empty() {
+            return Ok(default);
+        }
+        match target_from(&a) {
+            Some(t) => return Ok(t),
+            None => println!("  {}", ui.yellow("1, 2 or 3")),
+        }
+    }
+}
+
+fn config_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("XDG_CONFIG_HOME"))?;
+    Some(PathBuf::from(base).join("vground").join("drop-target.txt"))
+}
+
+fn load_last_target() -> Option<usize> {
+    target_from(&std::fs::read_to_string(config_path()?).ok()?)
+}
+
+fn save_last_target(t: usize) {
+    if let Some(p) = config_path() {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(p, TARGETS[t].id);
+    }
+}
+
+// ─── small helpers ───────────────────────────────────────────────────────────
+
+/// Print a prompt and read a line; `None` at end of input.
+fn ask(prompt: &str) -> Option<String> {
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+    let mut s = String::new();
+    match io::stdin().lock().read_line(&mut s) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(s),
+    }
+}
+
+/// The file name, cut from the left so the distinguishing tail survives —
+/// Spirula run names share a 60-character prefix.
+fn short_name(p: &Path, max: usize) -> String {
+    let n = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let chars: Vec<char> = n.chars().collect();
+    if chars.len() <= max {
+        format!("{n:<max$}")
+    } else {
+        let tail: String = chars[chars.len() - (max - 3)..].iter().collect();
+        format!("...{tail}")
+    }
+}
+
+fn human_bytes(b: u64) -> String {
+    let b = b as f64;
+    if b >= 1e9 {
+        format!("{:.2} GB", b / 1e9)
+    } else if b >= 1e6 {
+        format!("{:.0} MB", b / 1e6)
+    } else {
+        format!("{:.0} KB", b / 1e3)
+    }
+}
+
+/// Show the file in Explorer (Windows) or its folder elsewhere.
+fn reveal(p: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // explorer wants `/select,"path"` verbatim; std's argument quoting
+        // would wrap the whole thing and explorer would open Documents.
+        let path = p.to_string_lossy().replace('/', "\\");
+        if path.chars().count() < 260 {
+            let _ = Command::new("explorer").raw_arg(format!("/select,\"{path}\"")).spawn();
+        } else if let Some(d) = p.parent() {
+            // Explorer's /select gives up past MAX_PATH; the folder still opens.
+            let dir = d.to_string_lossy().replace('/', "\\");
+            let _ = Command::new("explorer").raw_arg(format!("\"{dir}\"")).spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(d) = p.parent() {
+            let _ = Command::new("xdg-open").arg(d).spawn();
+        }
+    }
+}
+
+// ─── console ─────────────────────────────────────────────────────────────────
+
+struct Ui {
+    color: bool,
+    owns_console: bool,
+}
+
+impl Ui {
+    fn init() -> Ui {
+        let tty = io::stdout().is_terminal();
+        let color = tty && std::env::var_os("NO_COLOR").is_none() && console::enable_vt();
+        Ui { color, owns_console: console::owns_console() }
+    }
+    fn paint(&self, code: &str, s: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+    /// Clear the rest of a `\r`-overwritten line.
+    fn eol(&self) -> &'static str {
+        if self.color { "\x1b[K" } else { "                    " }
+    }
+    fn bold(&self, s: &str) -> String {
+        self.paint("1", s)
+    }
+    fn dim(&self, s: &str) -> String {
+        self.paint("2", s)
+    }
+    fn red(&self, s: &str) -> String {
+        self.paint("31;1", s)
+    }
+    fn green(&self, s: &str) -> String {
+        self.paint("32;1", s)
+    }
+    fn yellow(&self, s: &str) -> String {
+        self.paint("33", s)
+    }
+    fn cyan(&self, s: &str) -> String {
+        self.paint("36;1", s)
+    }
+}
+
+/// The only `unsafe` in vground: three kernel32 calls, so that a double-clicked
+/// window stays open long enough to read and colours work in the classic
+/// console. Both degrade to "no pause, no colour" if any call fails.
+#[cfg(windows)]
+mod console {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n: u32) -> *mut c_void;
+        fn GetConsoleMode(h: *mut c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(h: *mut c_void, mode: u32) -> i32;
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+
+    pub fn enable_vt() -> bool {
+        // SAFETY: plain Win32 calls on our own std handle; `mode` outlives them.
+        unsafe {
+            let h = GetStdHandle(STD_OUTPUT_HANDLE);
+            if h.is_null() || h as isize == -1 {
+                return false;
+            }
+            let mut mode = 0u32;
+            if GetConsoleMode(h, &mut mode) == 0 {
+                return false;
+            }
+            mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0
+                || SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+        }
+    }
+
+    /// True when this process is the console's only one — Explorer launched
+    /// us (double-click, drag-drop, Send To) rather than a shell.
+    pub fn owns_console() -> bool {
+        let mut ids = [0u32; 4];
+        // SAFETY: the buffer and its length agree.
+        let n = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
+        n == 1
+    }
+}
+
+#[cfg(not(windows))]
+mod console {
+    pub fn enable_vt() -> bool {
+        true
+    }
+    pub fn owns_console() -> bool {
+        false
+    }
+}
+
+// ─── a JSON reader for vground's own output ──────────────────────────────────
+
+/// Enough JSON to read `--emit-matrix`, and no more: vground has no
+/// dependencies and a 100-line reader is cheaper than the first one.
+mod json {
+    pub enum J {
+        Null,
+        Bool(bool),
+        Num(f64),
+        Str(String),
+        Arr(Vec<J>),
+        Obj(Vec<(String, J)>),
+    }
+
+    impl J {
+        pub fn get(&self, k: &str) -> Option<&J> {
+            match self {
+                J::Obj(v) => v.iter().find(|(key, _)| key == k).map(|(_, x)| x),
+                _ => None,
+            }
+        }
+        pub fn num(&self) -> Option<f64> {
+            if let J::Num(n) = self { Some(*n) } else { None }
+        }
+        pub fn bool(&self) -> Option<bool> {
+            if let J::Bool(b) = self { Some(*b) } else { None }
+        }
+        pub fn str(&self) -> Option<&str> {
+            if let J::Str(s) = self { Some(s) } else { None }
+        }
+        pub fn arr(&self) -> Option<&[J]> {
+            if let J::Arr(a) = self { Some(a) } else { None }
+        }
+        pub fn is_null(&self) -> bool {
+            matches!(self, J::Null)
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<J, String> {
+        let b: Vec<char> = s.chars().collect();
+        let mut i = 0;
+        let v = value(&b, &mut i)?;
+        ws(&b, &mut i);
+        if i != b.len() {
+            return Err(format!("trailing data at {i}"));
+        }
+        Ok(v)
+    }
+
+    fn ws(b: &[char], i: &mut usize) {
+        while *i < b.len() && b[*i].is_whitespace() {
+            *i += 1;
+        }
+    }
+
+    fn lit(b: &[char], i: &mut usize, word: &str, v: J) -> Result<J, String> {
+        let w: Vec<char> = word.chars().collect();
+        if b.get(*i..*i + w.len()) == Some(&w[..]) {
+            *i += w.len();
+            Ok(v)
+        } else {
+            Err(format!("bad literal at {i}"))
+        }
+    }
+
+    fn value(b: &[char], i: &mut usize) -> Result<J, String> {
+        ws(b, i);
+        match b.get(*i) {
+            None => Err("unexpected end".into()),
+            Some('{') => {
+                *i += 1;
+                let mut o = Vec::new();
+                ws(b, i);
+                if b.get(*i) == Some(&'}') {
+                    *i += 1;
+                    return Ok(J::Obj(o));
+                }
+                loop {
+                    ws(b, i);
+                    let k = match value(b, i)? {
+                        J::Str(s) => s,
+                        _ => return Err(format!("object key at {i} is not a string")),
+                    };
+                    ws(b, i);
+                    if b.get(*i) != Some(&':') {
+                        return Err(format!("expected ':' at {i}"));
+                    }
+                    *i += 1;
+                    o.push((k, value(b, i)?));
+                    ws(b, i);
+                    match b.get(*i) {
+                        Some(',') => *i += 1,
+                        Some('}') => {
+                            *i += 1;
+                            return Ok(J::Obj(o));
+                        }
+                        _ => return Err(format!("expected ',' or '}}' at {i}")),
+                    }
+                }
+            }
+            Some('[') => {
+                *i += 1;
+                let mut a = Vec::new();
+                ws(b, i);
+                if b.get(*i) == Some(&']') {
+                    *i += 1;
+                    return Ok(J::Arr(a));
+                }
+                loop {
+                    a.push(value(b, i)?);
+                    ws(b, i);
+                    match b.get(*i) {
+                        Some(',') => *i += 1,
+                        Some(']') => {
+                            *i += 1;
+                            return Ok(J::Arr(a));
+                        }
+                        _ => return Err(format!("expected ',' or ']' at {i}")),
+                    }
+                }
+            }
+            Some('"') => {
+                *i += 1;
+                let mut s = String::new();
+                loop {
+                    match b.get(*i) {
+                        None => return Err("unterminated string".into()),
+                        Some('"') => {
+                            *i += 1;
+                            return Ok(J::Str(s));
+                        }
+                        Some('\\') => {
+                            *i += 1;
+                            match b.get(*i) {
+                                Some('n') => s.push('\n'),
+                                Some('t') => s.push('\t'),
+                                Some('r') => s.push('\r'),
+                                Some('b') => s.push('\u{8}'),
+                                Some('f') => s.push('\u{c}'),
+                                Some('u') => {
+                                    let hex: String = b.get(*i + 1..*i + 5).ok_or("short \\u")?.iter().collect();
+                                    let c = u32::from_str_radix(&hex, 16).map_err(|_| "bad \\u")?;
+                                    s.push(char::from_u32(c).unwrap_or('\u{fffd}'));
+                                    *i += 4;
+                                }
+                                Some(c) => s.push(*c),
+                                None => return Err("unterminated escape".into()),
+                            }
+                            *i += 1;
+                        }
+                        Some(c) => {
+                            s.push(*c);
+                            *i += 1;
+                        }
+                    }
+                }
+            }
+            Some('t') => lit(b, i, "true", J::Bool(true)),
+            Some('f') => lit(b, i, "false", J::Bool(false)),
+            Some('n') => lit(b, i, "null", J::Null),
+            Some(_) => {
+                let start = *i;
+                while *i < b.len() && matches!(b[*i], '0'..='9' | '-' | '+' | '.' | 'e' | 'E') {
+                    *i += 1;
+                }
+                let t: String = b[start..*i].iter().collect();
+                t.parse().map(J::Num).map_err(|_| format!("bad number `{t}` at {start}"))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drops_split_on_quotes_and_spaces() {
+        let v = split_drop(r#""C:\a b\c.ply" D:\x.spz 'E:\q r.sog'"#);
+        assert_eq!(v, vec![PathBuf::from(r"C:\a b\c.ply"), PathBuf::from(r"D:\x.spz"), PathBuf::from(r"E:\q r.sog")]);
+        let v = split_drop(r"& 'C:\a b\c.ply'");
+        assert_eq!(v, vec![PathBuf::from(r"C:\a b\c.ply")]);
+        // An apostrophe inside a bare token is part of the name.
+        assert_eq!(split_drop(r"D:\Anna's\s.ply"), vec![PathBuf::from(r"D:\Anna's\s.ply")]);
+    }
+
+    #[test]
+    fn nearest_axis_snaps_with_sign() {
+        let (a, off) = nearest_axis([-0.140, -0.211, 0.967]);
+        assert_eq!(a, "z");
+        assert!((off - 15.0).abs() < 1.0, "{off}");
+        assert_eq!(nearest_axis([0.0, -1.0, 0.0]).0, "-y");
+        assert_eq!(nearest_axis([0.9, 0.1, 0.0]).0, "x");
+    }
+
+    #[test]
+    fn fixed_angles() {
+        assert_eq!(fixed_angle("z", "-y"), 90.0);
+        assert_eq!(fixed_angle("y", "-y"), 180.0);
+        assert_eq!(fixed_angle("-y", "-y"), 0.0);
+    }
+
+    #[test]
+    fn outputs_are_tagged_and_guarded() {
+        let o = output_for(Path::new(r"D:\s\scan.ply"), &TARGETS[0]);
+        assert_eq!(o, PathBuf::from(r"D:\s\scan_supersplat_vground.ply"));
+        assert!(is_output(&o));
+        assert_eq!(output_for(Path::new("a.ksplat"), &TARGETS[2]), PathBuf::from("a_zup_vground.ply"));
+    }
+
+    #[test]
+    fn colliding_outputs_keep_their_source_extension() {
+        let files = [PathBuf::from(r"D:\s\scan.ply"), PathBuf::from(r"D:\s\scan.ksplat"), PathBuf::from(r"D:\s\b.spz")];
+        let o = plan_outputs(&files, &TARGETS[0]);
+        assert_eq!(o[0], PathBuf::from(r"D:\s\scan_ply_supersplat_vground.ply"));
+        assert_eq!(o[1], PathBuf::from(r"D:\s\scan_ksplat_supersplat_vground.ply"));
+        assert_eq!(o[2], PathBuf::from(r"D:\s\b_supersplat_vground.spz"));
+    }
+
+    #[test]
+    fn a_borrowed_vector_is_passed_as_numbers_even_when_axis_aligned() {
+        let fx = Fixed { up: [0.0, 0.0, 1.0], name: "#2's floor".into(), axis: false, donor: Some(1), guess: false };
+        assert_eq!(fx.arg(), "0.000000000,0.000000000,1.000000000");
+        assert_eq!(Fixed::axis("-y").arg(), "-y");
+        assert!(!Fixed::axis("z").guess && Fixed::axis("z").guessed().guess);
+    }
+
+    #[test]
+    fn json_reads_emit_matrix_shapes() {
+        let j = json::parse(r#"{"a":[1,-2.5e-1,3],"p":null,"s":{"source":"cameras","ok":true},"q":"x\"\\y\u0041"}"#).unwrap();
+        assert_eq!(j.get("a").unwrap().arr().unwrap()[1].num(), Some(-0.25));
+        assert!(j.get("p").unwrap().is_null());
+        assert_eq!(j.get("s").unwrap().get("source").unwrap().str(), Some("cameras"));
+        assert_eq!(j.get("s").unwrap().get("ok").unwrap().bool(), Some(true));
+        assert_eq!(j.get("q").unwrap().str(), Some("x\"\\yA"));
+        assert!(json::parse("{\"a\":1} x").is_err());
+    }
+
+    #[test]
+    fn targets_parse_by_number_and_name() {
+        assert_eq!(target_from("1"), Some(0));
+        assert_eq!(target_from(" SuperSplat "), Some(0));
+        assert_eq!(target_from("zup"), Some(2));
+        assert_eq!(target_from("w"), None);
+    }
+}

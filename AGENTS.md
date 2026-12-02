@@ -66,6 +66,17 @@ Do you have the capture's camera poses?
         model once, pass --up-hint <axis>, and sign.source becomes "hint".
 ```
 
+Two shortcuts sit beside that tree, and neither is an estimate:
+
+- **`--assume-up <axis|x,y,z>`** — the caller *states* the input's up. Use it
+  when the producer's convention is known and fixed (Spirula writes Z-up,
+  INRIA/COLMAP trainers write Y-down). It gives an exact remap and is only as
+  right as the claim. It also takes a vector, for reusing a passing estimate
+  on another model **in the same verified frame**.
+- **`vground-drop`** — the interactive front-end for people. It applies the §4
+  gate per file and labels each one `AUTO` / `REUSE` / `FIXED` / `SKIP`. It is
+  not for pipelines: call `vground` directly there and apply the gate yourself.
+
 **vground is still less capable than the pose-based path on a survey.** It now
 has one of that estimator's four ideas — photographer-up, taken as a mode and
 gated on a frame check — and none of the nadir-grid or camera-right machinery.
@@ -126,6 +137,18 @@ Parse `--emit-matrix`. Schema:
             "vote":…, "confidence":…, "edge":…, "area":…, "horiz":…, "colour":…, "mass":… }
 }
 ```
+
+With `--assume-up` nothing is estimated, and the JSON says so by leaving the
+estimate out rather than faking it:
+
+```jsonc
+{ "input": "...", "output": "...", "assumed": true,
+  "up": [x, y, z], "up_axis": "-y", "angle_deg": 90.0, "rotation": [[…],[…],[…]],
+  "euler_deg": { … }, "sign": { "source": "assumed", "method": "assumed", "flip": bool } }
+```
+
+No `score`, `margin`, `manhattan`, `prior` or `cameras`. A consumer that gates
+on `sign.source == "cameras"` correctly refuses these; check `assumed` first.
 
 ### Gate checks
 
@@ -261,6 +284,18 @@ descriptions.
   floor-down in SuperSplat because that viewer reads ply as Y-down. Do not
   describe such output as "Y-up", and do not assume other viewers agree — the
   README lists which do.
+
+- **An `--assume-up` output was not estimated.** Report it as "remapped from
+  the stated Z-up" (or similar), never as "levelled" or "detected". An axis
+  remap keeps whatever tilt the file already had: on the car capture the
+  estimated floor sat 7–12° from Spirula's Z axis.
+
+- **A `REUSE` borrows a floor, it does not find one.** vground-drop reuses a
+  sibling's `up` only when both models share a camera path and both pass the
+  **points3D-backed** frame check against it (a bare `transforms.json` is never
+  enough). Even then, two passing siblings of one scene
+  disagreed by **5.8°** (a full run and a SuperSplat crop of it). That spread is
+  the honest uncertainty of the estimate on that scene, and the plan prints it.
 
 - **Determinism is real and worth claiming.** There is no RNG anywhere in the
   estimator, the mode search or the frame check (its random baseline is a

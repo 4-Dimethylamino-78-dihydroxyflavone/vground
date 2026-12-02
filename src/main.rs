@@ -39,6 +39,13 @@ OPTIONS
                         (z, -y, …) or three numbers (0.03,0.73,0.68). vground
                         refines it within 30°. Beats the camera prior. For a
                         walkthrough that arrived without its poses.
+      --assume-up <v>   skip the estimate: the input's up IS this direction —
+                        an axis name (z, -y, …) or three numbers, e.g. the `up`
+                        of an earlier run on the same frame. An axis gives an
+                        exact remap: a Spirula Z-up splat to SuperSplat is
+                        `--assume-up z --up-axis -y`. Reads no splats and no
+                        cameras: never confidently wrong, only wrong if the
+                        claim is.
       --flip            invert the chosen up direction (applied last)
       --dry-run         estimate and report, write nothing
       --emit-matrix     print the rotation as JSON on stdout
@@ -73,6 +80,7 @@ struct Args {
     up_axis: usize,
     up_sign: f64,
     up_hint: Option<[f64; 3]>,
+    assume_up: Option<[f64; 3]>,
     no_cameras: bool,
     flip: bool,
     dry_run: bool,
@@ -91,6 +99,7 @@ fn parse() -> Result<Args, String> {
         up_axis: 1,
         up_sign: 1.0,
         up_hint: None,
+        assume_up: None,
         no_cameras: false,
         flip: false,
         dry_run: false,
@@ -141,6 +150,10 @@ fn parse() -> Result<Args, String> {
                 a.up_hint = Some(parse_hint(&next(i, "--up-hint")?)?);
                 i += 1;
             }
+            "--assume-up" => {
+                a.assume_up = Some(parse_dir(&next(i, "--assume-up")?, "--assume-up")?);
+                i += 1;
+            }
             "--sample" => {
                 a.sample = next(i, "--sample")?
                     .parse()
@@ -175,6 +188,18 @@ fn parse() -> Result<Args, String> {
         }
         i += 1;
     }
+    // An assumption and a hint answer the same question two different ways;
+    // silently preferring one would hide that the caller was confused.
+    if a.assume_up.is_some() && a.up_hint.is_some() {
+        return Err("--assume-up and --up-hint conflict: --assume-up is exact, --up-hint is \
+                    refined within 30°. Pass one."
+            .into());
+    }
+    if a.assume_up.is_some() && a.cameras.is_some() {
+        return Err("--assume-up reads no cameras; drop --cameras, or drop --assume-up to let \
+                    the poses decide"
+            .into());
+    }
     Ok(a)
 }
 
@@ -197,6 +222,11 @@ fn parse_axis(s: &str) -> Option<(usize, f64)> {
 
 /// An axis name or `x,y,z`, normalised.
 fn parse_hint(s: &str) -> Result<[f64; 3], String> {
+    parse_dir(s, "--up-hint")
+}
+
+/// An axis name or `x,y,z`, normalised; errors name `flag`.
+fn parse_dir(s: &str, flag: &str) -> Result<[f64; 3], String> {
     if let Some((idx, sign)) = parse_axis(s) {
         let mut v = [0.0; 3];
         v[idx] = sign;
@@ -205,16 +235,16 @@ fn parse_hint(s: &str) -> Result<[f64; 3], String> {
     let parts: Vec<&str> = s.split(',').map(str::trim).collect();
     if parts.len() != 3 {
         return Err(format!(
-            "--up-hint needs an axis name (x, -y, z …) or three numbers `x,y,z`, got `{s}`"
+            "{flag} needs an axis name (x, -y, z …) or three numbers `x,y,z`, got `{s}`"
         ));
     }
     let mut v = [0.0; 3];
     for (k, p) in parts.iter().enumerate() {
-        v[k] = p.parse().map_err(|_| format!("--up-hint: `{p}` is not a number"))?;
+        v[k] = p.parse().map_err(|_| format!("{flag}: `{p}` is not a number"))?;
     }
     let n = estimate::dot(v, v).sqrt();
     if !n.is_finite() || n < 1e-9 {
-        return Err("--up-hint must be a finite, non-zero vector".into());
+        return Err(format!("{flag} must be a finite, non-zero vector"));
     }
     Ok([v[0] / n, v[1] / n, v[2] / n])
 }
@@ -233,6 +263,10 @@ fn line_angle_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 const SUFFIX: &str = "_upright_vground";
+/// Every name vground or vground-drop writes ends in this, whatever the target
+/// tag in front of it (`_upright_vground`, `_supersplat_vground`, ...). The
+/// double-rotation guard keys on it.
+const MARK: &str = "_vground";
 
 struct Prior {
     dir: [f64; 3],
@@ -267,7 +301,7 @@ fn run() -> Result<(), String> {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if stem.ends_with(SUFFIX) {
+    if stem.to_lowercase().ends_with(MARK) {
         return Err(format!(
             "{} is already a vground output; refusing to rotate it twice",
             input.display()
@@ -300,6 +334,30 @@ fn run() -> Result<(), String> {
             input.display(),
             output.display()
         ));
+    }
+
+    if let Some(assumed) = a.assume_up {
+        // Nothing is estimated, but a dry run must still refuse what the real
+        // write would: for a ply that costs one header read. Other formats are
+        // only validated by gsbox at write time, and the line below says so.
+        if from == "ply" {
+            if !ply::read_header(&input)?.is_splat() {
+                return Err(format!(
+                    "{}: no per-splat rotation/scale fields — a plain point cloud or mesh, which \
+                     gsbox will not rotate as a splat",
+                    input.display()
+                ));
+            }
+        } else if a.dry_run {
+            eprintln!(
+                "[vground] note    --assume-up reads nothing from a .{from} input; gsbox validates it \
+                 only when the real write runs"
+            );
+        }
+        return run_assumed(
+            &gs, &input, &output, &sub, &to, assumed, (a.up_axis, a.up_sign), a.flip, a.emit,
+            a.dry_run,
+        );
     }
 
     // ── read ─────────────────────────────────────────────────────────────────
@@ -713,6 +771,88 @@ fn run() -> Result<(), String> {
         );
     }
 
+    finish(&gs, &sub, &input, &output, &to, (rx, ry, rz), a.dry_run)
+}
+
+/// `--assume-up`: the caller states the input's up direction outright. No
+/// splat is read, no camera is consulted, nothing is estimated — the rotation
+/// is the shortest one from that direction to the target. For a coordinate
+/// axis that is an exact 90° or 180° turn: the right tool for "this trainer
+/// always writes Z-up", the wrong one for a scene that is merely roughly
+/// level. A vector is for reusing an estimate made on another model in the
+/// same frame (a sibling training run, a cropped copy).
+#[allow(clippy::too_many_arguments)]
+fn run_assumed(
+    gs: &str,
+    input: &Path,
+    output: &Path,
+    sub: &str,
+    to: &str,
+    assumed: [f64; 3],
+    (ti, tsign): (usize, f64),
+    flip: bool,
+    emit: bool,
+    dry_run: bool,
+) -> Result<(), String> {
+    let mut up = assumed;
+    let is_axis = up.iter().filter(|c| c.abs() == 1.0).count() == 1;
+    eprintln!(
+        "[vground] assume  up = [{:+.3}, {:+.3}, {:+.3}] in the input's frame (--assume-up): no \
+         estimate, no cameras — {}, only as right as that claim",
+        up[0],
+        up[1],
+        up[2],
+        if is_axis { "an exact axis remap" } else { "a stated direction" }
+    );
+    if flip {
+        up = [-up[0], -up[1], -up[2]];
+        eprintln!("[vground] flip    --flip: using the opposite direction");
+    }
+    let mut target = [0.0; 3];
+    target[ti] = tsign;
+    let label = axis_label(ti, tsign);
+    let r = gsbox::rodrigues(up, target);
+    let (rx, ry, rz) = gsbox::euler_zyx(r);
+    let angle = (((r[0][0] + r[1][1] + r[2][2]) - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees();
+    eprintln!(
+        "[vground] rotate  up = [{:+.3}, {:+.3}, {:+.3}]   {angle:.2}° to {label}-up   ->  \
+         -rx {rx:.6} -ry {ry:.6} -rz {rz:.6}",
+        up[0], up[1], up[2]
+    );
+    if emit {
+        // The estimate's fields (score, margin, candidates, manhattan, prior,
+        // cameras) are absent rather than faked: nothing was estimated.
+        println!(
+            "{{\"input\":{},\"output\":{},\"assumed\":true,\"up\":[{:.9},{:.9},{:.9}],\
+\"up_axis\":\"{}\",\"angle_deg\":{:.6},\
+\"rotation\":[[{:.9},{:.9},{:.9}],[{:.9},{:.9},{:.9}],[{:.9},{:.9},{:.9}]],\
+\"euler_deg\":{{\"rx\":{:.6},\"ry\":{:.6},\"rz\":{:.6},\"order\":\"R = Rz*Ry*Rx\"}},\
+\"sign\":{{\"source\":\"assumed\",\"method\":\"assumed\",\"flip\":{}}}}}",
+            json_str(&input.to_string_lossy()),
+            json_str(&output.to_string_lossy()),
+            up[0], up[1], up[2],
+            label,
+            angle,
+            r[0][0], r[0][1], r[0][2],
+            r[1][0], r[1][1], r[1][2],
+            r[2][0], r[2][1], r[2][2],
+            rx, ry, rz,
+            flip
+        );
+    }
+    finish(gs, sub, input, output, to, (rx, ry, rz), dry_run)
+}
+
+/// The shared tail: the requantisation note, the dry-run stop, the gsbox write.
+fn finish(
+    gs: &str,
+    sub: &str,
+    input: &Path,
+    output: &Path,
+    to: &str,
+    (rx, ry, rz): (f64, f64, f64),
+    dry_run: bool,
+) -> Result<(), String> {
     // Measured, not assumed (ADR-0001 Validation): gsbox round-trips through
     // its 8-bit splat model, so even an identity pass requantises rotation,
     // colour, opacity and SH. For spz/sog/splat that loss is inherent to the
@@ -729,16 +869,15 @@ fn run() -> Result<(), String> {
         );
     }
 
-    if a.dry_run {
+    if dry_run {
         eprintln!("[vground] dry-run nothing written");
         return Ok(());
     }
 
-    // ── apply ────────────────────────────────────────────────────────────────
     gsbox::run(
-        &gs,
+        gs,
         &[
-            sub.clone(),
+            sub.to_string(),
             "-i".into(),
             input.to_string_lossy().into_owned(),
             "-o".into(),

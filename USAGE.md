@@ -11,6 +11,71 @@ Everything below is copy-pasteable into PowerShell.
 
 ---
 
+## 0. Just want it upright in SuperSplat? Drag and drop
+
+`vground-drop.exe` is built beside `vground.exe` and does the whole job without
+typing flags. After the one-time setup in §1 (build, and point it at gsbox):
+
+1. **Drag** one or more splats, or whole folders, onto `vground-drop.exe`.
+   Or double-click it and drag them into the window. Folders are searched
+   four levels deep.
+2. **Pick the viewer** you are about to open: `1` SuperSplat, `2` Y-up
+   (glTF / three.js), `3` Z-up (Blender / CloudCompare). Enter repeats your
+   last choice.
+3. **Read the plan, press Enter.** Each file gets one line saying what will
+   happen to it, and why:
+
+```
+  1   REUSE  ..._dataset_2_20261130-165125.ply   829 MB  #2's floor → -y-up, turn 83.2°
+        fixed: same camera poses as #2, which passed — reusing its floor; the 2 passing siblings agree within 5.8°
+        auto not trusted here (it would turn 41.5°):
+          - no floor lies within 30° of the camera-up direction (under-trained or tilted capture)
+          - only 8% of splats are flat enough to show a surface direction
+  2   AUTO   ..._dataset_2_20261130-170005.ply   1.74 GB  turn 83.2°
+        auto: floor found near the camera-up direction; up/down from how the camera was held
+        levels a 6.9° tilt that a plain z-up remap would leave in
+```
+
+| tag | what it does |
+|---|---|
+| `AUTO` | vground's own estimate. Used only when it passes every check in AGENTS.md §4: camera poses matched the splat and decided up/down, the floor search found a floor, enough splats were usable. Levels a tilted scene, which a plain axis swap can't. |
+| `REUSE` | The estimate failed on this file, but another file in the batch was trained from the **same COLMAP poses**, both passed the points3D frame check against them, and that one's estimate passed. Same world frame, so its floor applies here. Typical for an under-trained run next to a finished one, or a SuperSplat crop next to its source. If you flip or skip the donor, the borrower follows. |
+| `FIXED` | An exact 90°/180° axis remap, e.g. "assuming Z-up". Used when the estimate failed and nothing could be reused. The rotation is exact; the *assumption* comes from how the camera was mostly held, else from Spirula's Z axis, which is the mean camera-up and not gravity. Offered only when the poses matched the splat and it isn't a drone survey. It leaves in whatever tilt the file already had. |
+| `SKIP` | Already facing the right way, or no safe fallback. Type its number to choose by hand. |
+
+Type a file's **number** to override it: auto, auto flipped, "the file is
+Z-up / Y-up / Y-down", reuse a sibling, or skip. Nothing is written until you
+press Enter on the plan. Output lands beside each input as
+`<name>_supersplat_vground.ply` (or `_yup_` / `_zup_`); originals are never
+touched.
+
+**Put it in Send To**, so you can right-click any splat → Send to → vground:
+
+```powershell
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:APPDATA\Microsoft\Windows\SendTo\vground (upright).lnk")
+$s.TargetPath = "C:\path\to\vground\target\release\vground-drop.exe"
+$s.Save()
+```
+
+**Scripted, no questions:** `--yes` (which needs `--target`) writes the `AUTO`
+and `REUSE` rows and skips everything else, including a `FIXED` axis the tool
+only guessed. `--dry-run` prints the plan only. Each file is written under a
+temporary name and renamed when gsbox finishes, so an interrupted run never
+leaves a half-written file under the real name.
+
+```powershell
+vground-drop "D:\Splats" --target supersplat --dry-run
+vground-drop "D:\Splats" --target supersplat --yes
+```
+
+**Set `VGROUND_GSBOX` permanently** (§1.2) or drop `gsbox.exe` next to
+`vground.exe`. A double-clicked program does not see a variable you set only
+in one PowerShell window.
+
+The rest of this guide is the command-line tool underneath.
+
+---
+
 ## 1. One-time setup
 
 ### 1.1 Build the program
@@ -265,6 +330,23 @@ a directory containing them (it looks for `images.bin`, `images.txt`,
 `points3D.bin`/`.txt` beside the images is read too — it is what proves the
 poses and the splat share a frame.
 
+### You already know which way is up: just swap axes
+
+No estimate, no cameras, no checks — just the rotation from the axis you
+name to the one you want:
+
+```powershell
+vground scene.ply --assume-up z  --up-axis -y   # Spirula (Z-up) → SuperSplat
+vground scene.ply --assume-up -y --up-axis z    # INRIA/COLMAP (Y-down) → Blender
+vground scene.ply --assume-up y  --up-axis -y   # three.js export → SuperSplat (180°)
+```
+
+It's the manual rotation you'd otherwise do in the viewer, done once in the
+file. It does not level a scene that was a few degrees off to start with;
+the auto estimate does that. `--assume-up` also takes a vector, which is
+how `vground-drop` reuses one model's floor on another model in the same
+frame: pass the `up` from that model's `--emit-matrix`.
+
 ### No poses at all: give it a hint
 
 A splat that arrived on its own from an indoor capture will often print the
@@ -415,6 +497,7 @@ convention and a folder of confidently wrong outputs.
 | `-o`, `--output <file>` | beside the input | Where to write. |
 | `--to <ext>` | same as input | Convert while uprighting. `ksplat` is not a valid target. |
 | `--flip` | off | Invert the chosen direction. The fix when output is upside down. |
+| `--assume-up <v>` | — | **Skip the estimate.** "This file's up *is* `z`" (or `-y`, or `x,y,z`). With an axis it's an exact 90°/180° remap: `--assume-up z --up-axis -y` takes a Spirula Z-up splat to SuperSplat. Reads no splats, no cameras. Conflicts with `--up-hint` and `--cameras`. |
 
 ### Occasionally useful
 
@@ -484,7 +567,7 @@ convention and a folder of confidently wrong outputs.
 | `a competing axis scores nearly as well` | Low margin. Indoors this is the floor-versus-wall competition and the note above it says so — poses or a hint resolve it. Outdoors it means little vertical structure or mostly-round Gaussians; verify against a second capture of the same site if you can. |
 | `only N% of sampled splats are flat enough` | Under-trained or very noisy splats. The axis estimate is weakly supported; treat the result as a suggestion. |
 | `no per-splat rotation/scale fields` | You pointed it at a plain point cloud or a mesh. v1 estimates from splat normals only; mesh support is deferred. |
-| `is already a vground output; refusing to rotate it twice` | Working as designed. Rotate the original, not the result. |
+| `is already a vground output; refusing to rotate it twice` | Working as designed: any file whose name ends in `_vground` (`_upright_vground`, `_supersplat_vground`, …) is refused. Rotate the original, not the result. To retarget a finished output on purpose, rename it first. |
 | `gsbox cannot write .ksplat` | gsbox reads ksplat but cannot write it. Pick another `--to`. |
 | ``ply format is `ascii` `` | vground reads binary little-endian ply. Convert first: `gsbox p2p -i in.ply -o out.ply`. |
 | `output would overwrite the input (... are the same file)` | Your `-o` resolves to the input — possibly via different casing or a relative path. Give it a distinct name. |
