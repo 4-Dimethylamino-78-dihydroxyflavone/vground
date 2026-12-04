@@ -38,7 +38,7 @@ typing flags. After the one-time setup in §1 (build, and point it at gsbox):
 
 | tag | what it does |
 |---|---|
-| `AUTO` | vground's own estimate. Used only when it passes every check in AGENTS.md §4: camera poses matched the splat and decided up/down, the floor search found a floor, enough splats were usable. Levels a tilted scene, which a plain axis swap can't. |
+| `AUTO` | vground's own estimate. Used only when it passes every check in AGENTS.md §4: camera poses matched the splat and decided up/down, the floor search found a floor, enough splats were usable. Levels a tilted scene, which a plain axis swap can't. One exception: when the only complaint is that the floor sits 20-30° from how the camera was held, it is still `AUTO`, with a yellow "worth a look" line — check that file after it is written. `--yes` skips those. |
 | `REUSE` | The estimate failed on this file, but another file in the batch was trained from the **same COLMAP poses**, both passed the points3D frame check against them, and that one's estimate passed. Same world frame, so its floor applies here. Typical for an under-trained run next to a finished one, or a SuperSplat crop next to its source. If you flip or skip the donor, the borrower follows. |
 | `FIXED` | An exact 90°/180° axis remap, e.g. "assuming Z-up". Used when the estimate failed and nothing could be reused. The rotation is exact; the *assumption* comes from how the camera was mostly held, else from Spirula's Z axis, which is the mean camera-up and not gravity. Offered only when the poses matched the splat and it isn't a drone survey. It leaves in whatever tilt the file already had. |
 | `SKIP` | Already facing the right way, or no safe fallback. Type its number to choose by hand. |

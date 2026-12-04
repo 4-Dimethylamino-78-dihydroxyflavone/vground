@@ -217,6 +217,9 @@ fn run(ui: &Ui) -> Result<(), String> {
             if matches!(&r.action, Action::Fixed(fx) if fx.guess) {
                 r.action = Action::Skip;
                 r.why = format!("--yes skips a guessed axis — {}", r.why);
+            } else if r.soft && matches!(r.action, Action::Auto { .. }) {
+                r.action = Action::Skip;
+                r.why = "--yes skips an estimate that is worth a look — run without --yes to write it".into();
             }
         }
     }
@@ -425,6 +428,9 @@ struct Row {
     probe: Probe,
     probe_secs: f64,
     good: bool,
+    /// Not `good`, but every reason is a "worth a look" caution rather than a
+    /// failure: written by default when a person is watching, never by --yes.
+    soft: bool,
     reasons: Vec<String>,
     /// A fixed direction worth proposing when auto does not pass, and why.
     suggestion: Option<(Fixed, String)>,
@@ -441,6 +447,7 @@ impl Row {
             probe,
             probe_secs,
             good: false,
+            soft: false,
             reasons: vec![],
             suggestion: None,
             action: Action::Skip,
@@ -459,6 +466,9 @@ impl Row {
             return;
         }
         let mut why_not = Vec::new();
+        // AGENTS.md §4 calls a floor 20-30° from the prior "legal, worth a
+        // look": the cameras still chose the sign and bounded the axis.
+        let mut cautions = 0;
         if p.cameras && !p.frame_ok {
             why_not.push("camera poses were found but do not match this splat, so they were ignored".into());
         }
@@ -472,7 +482,11 @@ impl Row {
             why_not.push("walls and floor score alike, so the chosen 'floor' may be a wall".into());
         }
         if p.has_prior && p.refined_deg > 20.0 {
-            why_not.push(format!("the floor sits {:.0}° from the camera-up direction", p.refined_deg));
+            why_not.push(format!(
+                "the floor sits {:.0}° from how the camera was held (over 20° is worth a look; 30° is the limit)",
+                p.refined_deg
+            ));
+            cautions += 1;
         }
         if !p.has_prior && p.margin < 0.15 && !p.manhattan {
             why_not.push(format!("a different axis scores nearly as well (margin {:.0}%)", p.margin * 100.0));
@@ -493,6 +507,7 @@ impl Row {
             ));
         }
         self.good = why_not.is_empty();
+        self.soft = !self.good && cautions == why_not.len();
         self.reasons = why_not;
 
         // A fixed-axis fallback: the camera-up mode snapped to the nearest
@@ -536,6 +551,19 @@ impl Row {
             } else {
                 self.action = Action::Auto { flip: false };
                 self.why = format!("auto: {}", source_words(p));
+            }
+            return;
+        }
+        // A sibling's passing floor beats a cautioned estimate; a guessed
+        // axis does not.
+        let reuse = matches!(&self.suggestion, Some((fx, _)) if !fx.guess);
+        if self.soft && !reuse {
+            if p.angle < NOTHING_TO_DO_DEG {
+                self.action = Action::Skip;
+                self.why = format!("already {}-up to within {:.1}° — nothing to do", t.axis, p.angle);
+            } else {
+                self.action = Action::Auto { flip: false };
+                self.why = format!("auto: {} — check it once it is written", source_words(p));
             }
             return;
         }
@@ -950,7 +978,9 @@ fn print_plan(ui: &Ui, rows: &[Row], t: &Target) {
         );
         println!("        {}", ui.dim(&r.why));
         if !r.good && r.probe.error.is_none() {
-            let head = if matches!(r.action, Action::Auto { .. }) {
+            let head = if matches!(r.action, Action::Auto { .. }) && r.soft {
+                "auto, but worth a look:".to_string()
+            } else if matches!(r.action, Action::Auto { .. }) {
                 "auto chosen by hand despite:".to_string()
             } else {
                 format!("auto not trusted here (it would turn {:.1}°):", r.probe.angle)
@@ -994,7 +1024,7 @@ fn edit_row(ui: &Ui, r: &mut Row, t: &Target) {
         println!("  {}", ui.red("vground could not read this file; it can only be skipped."));
         return;
     }
-    println!("    {}  auto ({:.1}° turn{})", ui.bold("a"), r.probe.angle, if r.good { "" } else { ", not trusted" });
+    println!("    {}  auto ({:.1}° turn{})", ui.bold("a"), r.probe.angle, if r.good { "" } else if r.soft { ", worth a look" } else { ", not trusted" });
     println!("    {}  auto, upside-down fixed (--flip)", ui.bold("f"));
     println!("    {}  the file is Z-up        (Spirula, Blender, CloudCompare)", ui.bold("z"));
     println!("    {}  the file is Y-up        (glTF, three.js)", ui.bold("y"));
@@ -1572,6 +1602,36 @@ mod tests {
         assert!((off - 15.0).abs() < 1.0, "{off}");
         assert_eq!(nearest_axis([0.0, -1.0, 0.0]).0, "-y");
         assert_eq!(nearest_axis([0.9, 0.1, 0.0]).0, "x");
+    }
+
+    #[test]
+    fn a_floor_far_from_the_prior_is_a_caution_not_a_failure() {
+        let walk = |refined: f64| Probe {
+            angle: 93.6,
+            up: [-0.147, 0.063, 0.987],
+            sign_source: "cameras".into(),
+            sign_method: "orientation".into(),
+            sign_conf: 1.0,
+            margin: 0.06,
+            has_prior: true,
+            refined_deg: refined,
+            cameras: true,
+            frame_ok: true,
+            horiz_frac: 0.18,
+            ..Default::default()
+        };
+        let row = |p: Probe| Row::new(PathBuf::from("a.ply"), PathBuf::from("b.ply"), (p, 0.0), &TARGETS[0]);
+        let mut r = row(walk(24.4));
+        r.default_action(&TARGETS[0]);
+        assert!(!r.good && r.soft, "cautioned rows must not lend their floor");
+        assert!(matches!(r.action, Action::Auto { flip: false }));
+        let mut r = row(walk(5.0));
+        r.default_action(&TARGETS[0]);
+        assert!(r.good && !r.soft);
+        // A real failure beside the caution keeps the row skipped.
+        let mut r = row(Probe { frame_ok: false, ..walk(24.4) });
+        r.default_action(&TARGETS[0]);
+        assert!(!r.soft && matches!(r.action, Action::Skip));
     }
 
     #[test]
