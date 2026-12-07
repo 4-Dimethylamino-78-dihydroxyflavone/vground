@@ -16,7 +16,10 @@ vground splat.ply --cameras transforms.json
 **Just want it upright in SuperSplat?** Drag splats (or folders) onto
 `vground-drop.exe`, pick the viewer, press Enter. It shows what it will do to
 each file (estimate, reuse a sibling's floor, or a plain axis swap) and why,
-before writing anything. [USAGE.md §0](USAGE.md#0-just-want-it-upright-in-supersplat-drag-and-drop).
+before writing anything. The window stays open between batches (retry what
+failed, redo the same files for another viewer or format, drop the next lot),
+and "Convert only" changes the format (SOG, SPZ v3/v4, GLB, …) without
+rotating. [USAGE.md §0](USAGE.md#0-just-want-it-upright-in-supersplat-drag-and-drop).
 
 ```
 vground splat.ply --assume-up z --up-axis -y   # no estimate: "it's Z-up", make it SuperSplat

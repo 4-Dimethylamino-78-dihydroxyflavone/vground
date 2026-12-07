@@ -47,6 +47,14 @@ OPTIONS
                         cameras: never confidently wrong, only wrong if the
                         claim is.
       --flip            invert the chosen up direction (applied last)
+      --convert         change the format only: no estimate, no rotation.
+                        Writes <stem>.<ext> (or <stem>_converted.<ext> when
+                        the format is unchanged) unless -o names the output.
+                        A vground output may be converted; it is not rotated.
+      --out-version <n> container version to write: spz 2|3|4 (default 4, the
+                        newest; 3 is the most widely read), spx 1|2|3, sog 2
+      --quality <1-9>   gsbox compression quality for spz|sog|spx (default 5)
+      --sh <0-3>        highest SH degree to keep (default: all the input has)
       --dry-run         estimate and report, write nothing
       --emit-matrix     print the rotation as JSON on stdout
       --sample <n>      splats to sample for estimation (min 1000, default: 400000)
@@ -83,6 +91,10 @@ struct Args {
     assume_up: Option<[f64; 3]>,
     no_cameras: bool,
     flip: bool,
+    convert: bool,
+    out_version: Option<u32>,
+    quality: Option<u32>,
+    sh: Option<u32>,
     dry_run: bool,
     emit: bool,
     sample: usize,
@@ -102,6 +114,10 @@ fn parse() -> Result<Args, String> {
         assume_up: None,
         no_cameras: false,
         flip: false,
+        convert: false,
+        out_version: None,
+        quality: None,
+        sh: None,
         dry_run: false,
         emit: false,
         sample: 400_000,
@@ -173,6 +189,33 @@ fn parse() -> Result<Args, String> {
             }
             "--no-cameras" => a.no_cameras = true,
             "--flip" => a.flip = true,
+            "--convert" => a.convert = true,
+            "--out-version" => {
+                let v = next(i, "--out-version")?;
+                a.out_version =
+                    Some(v.parse().map_err(|_| format!("--out-version needs a number, got `{v}`"))?);
+                i += 1;
+            }
+            "--quality" => {
+                let v = next(i, "--quality")?;
+                a.quality = Some(
+                    v.parse()
+                        .ok()
+                        .filter(|q| (1..=9).contains(q))
+                        .ok_or_else(|| format!("--quality must be 1 to 9, got `{v}`"))?,
+                );
+                i += 1;
+            }
+            "--sh" => {
+                let v = next(i, "--sh")?;
+                a.sh = Some(
+                    v.parse()
+                        .ok()
+                        .filter(|d| *d <= 3)
+                        .ok_or_else(|| format!("--sh must be 0 to 3, got `{v}`"))?,
+                );
+                i += 1;
+            }
             "--dry-run" => a.dry_run = true,
             "--emit-matrix" => a.emit = true,
             "--selftest" => a.selftest = true,
@@ -200,7 +243,52 @@ fn parse() -> Result<Args, String> {
                     the poses decide"
             .into());
     }
+    if a.convert {
+        // A conversion that also took an orientation flag would look like it
+        // had been oriented. Refuse rather than drop the flag on the floor.
+        let clash = [
+            (a.assume_up.is_some(), "--assume-up"),
+            (a.up_hint.is_some(), "--up-hint"),
+            (a.flip, "--flip"),
+            (a.cameras.is_some(), "--cameras"),
+        ];
+        if let Some((_, flag)) = clash.iter().find(|(set, _)| *set) {
+            return Err(format!("--convert does not rotate, so {flag} has nothing to act on; drop one"));
+        }
+    }
     Ok(a)
+}
+
+/// The gsbox flags for the container options, checked against the format.
+///
+/// gsbox itself is forgiving in the wrong direction: `-ov 5` for spz silently
+/// writes the newest version instead (measured on v4.8.4), so a typo for "3"
+/// would produce a v4 file under a name that says otherwise.
+fn container_args(to: &str, a: &Args) -> Result<Vec<String>, String> {
+    let mut v = Vec::new();
+    if let Some(n) = a.out_version {
+        let ok: &[u32] = match to {
+            "spz" => &[2, 3, 4],
+            "spx" => &[1, 2, 3],
+            "sog" => &[2],
+            _ => return Err(format!("--out-version applies to spz, spx and sog, not .{to}")),
+        };
+        if !ok.contains(&n) {
+            let list: Vec<String> = ok.iter().map(u32::to_string).collect();
+            return Err(format!("gsbox writes .{to} version {} only, not {n}", list.join(", ")));
+        }
+        v.extend(["-ov".to_string(), n.to_string()]);
+    }
+    if let Some(q) = a.quality {
+        if !["spz", "spx", "sog"].contains(&to) {
+            return Err(format!("--quality applies to spz, spx and sog, not .{to}"));
+        }
+        v.extend(["-q".to_string(), q.to_string()]);
+    }
+    if let Some(d) = a.sh {
+        v.extend(["-sh".to_string(), d.to_string()]);
+    }
+    Ok(v)
 }
 
 /// `x`, `-y`, `+z` … → (index, sign).
@@ -286,7 +374,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let input = a.input.ok_or_else(|| "no input file (try --help)".to_string())?;
+    let input = a.input.clone().ok_or_else(|| "no input file (try --help)".to_string())?;
     if !input.is_file() {
         return Err(format!("{}: not a file", input.display()));
     }
@@ -301,7 +389,8 @@ fn run() -> Result<(), String> {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if stem.to_lowercase().ends_with(MARK) {
+    // The guard is against rotating twice; a conversion rotates nothing.
+    if !a.convert && stem.to_lowercase().ends_with(MARK) {
         return Err(format!(
             "{} is already a vground output; refusing to rotate it twice",
             input.display()
@@ -325,8 +414,15 @@ fn run() -> Result<(), String> {
         }
     }
     let sub = gsbox::subcommand(&from, &to)?;
+    let extra = container_args(&to, &a)?;
     let output = a.output.clone().unwrap_or_else(|| {
-        input.with_file_name(format!("{stem}{SUFFIX}.{to}"))
+        if !a.convert {
+            input.with_file_name(format!("{stem}{SUFFIX}.{to}"))
+        } else if to == from {
+            input.with_file_name(format!("{stem}_converted.{to}"))
+        } else {
+            input.with_file_name(format!("{stem}.{to}"))
+        }
     });
     if same_file(&input, &output) {
         return Err(format!(
@@ -334,6 +430,38 @@ fn run() -> Result<(), String> {
             input.display(),
             output.display()
         ));
+    }
+
+    if a.convert {
+        // `scan.spz` beside `scan.ply` is as likely someone else's file as an
+        // earlier conversion; only an explicit -o may replace it.
+        if a.output.is_none() && output.exists() && !a.dry_run {
+            return Err(format!("{} already exists; pass -o to replace it or name another", output.display()));
+        }
+        // Refuse only what is known to be wrong. A header vground cannot
+        // read (an ascii ply, say) may still be one gsbox can, and nothing
+        // here needs the splats — so that case is gsbox's to judge.
+        if from == "ply" && ply::read_header(&input).is_ok_and(|h| !h.is_splat()) {
+            return Err(format!(
+                "{}: no per-splat rotation/scale fields — a plain point cloud or mesh, which \
+                 gsbox cannot convert as a splat",
+                input.display()
+            ));
+        }
+        eprintln!(
+            "[vground] convert {from} -> {to}{}: format only, orientation untouched",
+            a.out_version.map(|n| format!(" v{n}")).unwrap_or_default()
+        );
+        if a.emit {
+            println!(
+                "{{\"input\":{},\"output\":{},\"converted\":true,\"to\":{},\"out_version\":{}}}",
+                json_str(&input.to_string_lossy()),
+                json_str(&output.to_string_lossy()),
+                json_str(&to),
+                a.out_version.map(|n| n.to_string()).unwrap_or_else(|| "null".into())
+            );
+        }
+        return finish(&gs, &sub, &input, &output, &to, None, &extra, a.dry_run);
     }
 
     if let Some(assumed) = a.assume_up {
@@ -356,7 +484,7 @@ fn run() -> Result<(), String> {
         }
         return run_assumed(
             &gs, &input, &output, &sub, &to, assumed, (a.up_axis, a.up_sign), a.flip, a.emit,
-            a.dry_run,
+            &extra, a.dry_run,
         );
     }
 
@@ -771,7 +899,7 @@ fn run() -> Result<(), String> {
         );
     }
 
-    finish(&gs, &sub, &input, &output, &to, (rx, ry, rz), a.dry_run)
+    finish(&gs, &sub, &input, &output, &to, Some((rx, ry, rz)), &extra, a.dry_run)
 }
 
 /// `--assume-up`: the caller states the input's up direction outright. No
@@ -792,6 +920,7 @@ fn run_assumed(
     (ti, tsign): (usize, f64),
     flip: bool,
     emit: bool,
+    extra: &[String],
     dry_run: bool,
 ) -> Result<(), String> {
     let mut up = assumed;
@@ -840,17 +969,20 @@ fn run_assumed(
             flip
         );
     }
-    finish(gs, sub, input, output, to, (rx, ry, rz), dry_run)
+    finish(gs, sub, input, output, to, Some((rx, ry, rz)), extra, dry_run)
 }
 
 /// The shared tail: the requantisation note, the dry-run stop, the gsbox write.
+/// `rot` is `None` for a conversion, which passes gsbox no rotation at all.
+#[allow(clippy::too_many_arguments)]
 fn finish(
     gs: &str,
     sub: &str,
     input: &Path,
     output: &Path,
     to: &str,
-    (rx, ry, rz): (f64, f64, f64),
+    rot: Option<(f64, f64, f64)>,
+    extra: &[String],
     dry_run: bool,
 ) -> Result<(), String> {
     // Measured, not assumed (ADR-0001 Validation): gsbox round-trips through
@@ -874,22 +1006,24 @@ fn finish(
         return Ok(());
     }
 
-    gsbox::run(
-        gs,
-        &[
-            sub.to_string(),
-            "-i".into(),
-            input.to_string_lossy().into_owned(),
-            "-o".into(),
-            output.to_string_lossy().into_owned(),
-            "-rx".into(),
-            format!("{rx:.6}"),
-            "-ry".into(),
-            format!("{ry:.6}"),
-            "-rz".into(),
-            format!("{rz:.6}"),
-        ],
-    )?;
+    let mut args = vec![
+        sub.to_string(),
+        "-i".into(),
+        input.to_string_lossy().into_owned(),
+        "-o".into(),
+        output.to_string_lossy().into_owned(),
+    ];
+    if let Some((rx, ry, rz)) = rot {
+        args.extend(["-rx".into(), format!("{rx:.6}"), "-ry".into(), format!("{ry:.6}"), "-rz".into(), format!("{rz:.6}")]);
+    }
+    args.extend(extra.iter().cloned());
+    gsbox::run(gs, &args)?;
+    // gsbox can exit 0 having written nothing (a bad output folder, a full
+    // disk caught late). A success that left no file is a failure.
+    match std::fs::metadata(output) {
+        Ok(m) if m.len() > 0 => {}
+        _ => return Err(format!("gsbox reported success but {} is missing or empty", output.display())),
+    }
     eprintln!(
         "[vground] wrote   {}  (gsbox {sub})",
         output.file_name().unwrap_or_default().to_string_lossy()

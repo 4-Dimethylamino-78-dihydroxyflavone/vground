@@ -6,6 +6,16 @@
 //! So the guards that matter — never overwrite the input, never rotate an
 //! output twice, the gsbox convention — live in exactly one place.
 //!
+//! It is one window for a whole sitting: files → what to do → format → plan →
+//! write, and from the plan or the end of a batch the user can go back a step,
+//! retry what failed, or start on new files. Nothing but `q` (or a fatal
+//! start-up error) ends it. `--yes`, `--dry-run` and a piped stdin keep the
+//! old one-pass behaviour, because a script must not sit at a prompt.
+//!
+//! A batch either puts files upright or only converts them (`vground
+//! --convert`). A conversion is never named `_vground`: that mark means
+//! "already rotated" and is what stops a second rotation.
+//!
 //! Two ways to turn a file, and the table says which one each file gets:
 //!
 //!   auto   vground estimates the floor (camera poses found beside the file
@@ -24,29 +34,38 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-vground-drop — put splats upright for the viewer you are about to open
+vground-drop — put splats upright for the viewer you are about to open,
+               or just convert them to another format
 
 USAGE
   Drag splat files or folders onto vground-drop.exe (or a shortcut to it),
-  or run it and drag them into the window.
+  or run it and drag them into the window. The window stays open: when a
+  batch is done you can retry what failed, redo the same files for another
+  viewer or format, or drop the next batch.
 
   vground-drop [files or folders…] [options]
 
 OPTIONS
   -t, --target <v>   supersplat | yup | zup   (default: ask; remembers the last)
-  -f, --format <f>   same | ply | sog | spz | spx   (default: ask; same as
-                     the input under --yes). sog and spz are the compact
-                     formats SuperSplat loads; both are lossy.
+  -c, --convert      change the format only; orientation is left alone.
+                     Needs --format. Writes <name>.<ext> beside each input.
+  -f, --format <f>   same | ply | sog | spz | spz3 | spz2 | spx | splat | glb
+                     (default: ask; same as the input under --yes).
+                     spz is gsbox's newest container (v4); spz3 is the older
+                     gzip one more viewers read. sog, spz, spx and splat are
+                     lossy. glb is KHR_gaussian_splatting, about ply-sized.
       --yes          write the recommended plan without asking (needs
-                     --target). AUTO and REUSE rows are written; a FIXED
-                     axis the tool guessed is skipped, never written unseen.
+                     --target or --convert). AUTO and REUSE rows are written;
+                     a FIXED axis the tool guessed is skipped, never written
+                     unseen, and a conversion never replaces an existing file.
       --dry-run      show the plan, write nothing
   -h, --help         this
 
-Writes <name>_<target>_vground.<ext> beside each input. Originals are never
-touched. For SuperSplat the file name is kept to 100 characters (its limit)
-by trimming the front of the name. Folders are searched up to four levels deep for .ply .splat .spx
-.spz .sog .ksplat .glb, skipping anything already ending in _vground.
+Upright copies are written as <name>_<target>_vground.<ext> beside each input.
+Originals are never touched. For SuperSplat the file name is kept to 100
+characters (its limit) by trimming the front of the name. Folders are searched
+up to four levels deep for .ply .splat .spx .spz .sog .ksplat .glb; already
+upright (_vground) files are skipped unless you are only converting.
 ";
 
 /// A viewer family and the up axis it wants.
@@ -76,37 +95,105 @@ const EXTS: [&str; 7] = ["ply", "splat", "spx", "spz", "sog", "ksplat", "glb"];
 const MARK: &str = "_vground";
 /// Below this, rewriting the file costs 8-bit requantisation and buys nothing.
 const NOTHING_TO_DO_DEG: f64 = 1.0;
+/// conhost pastes a dropped path through a MAX_PATH buffer: anything longer
+/// arrives cut at 259 characters, closing quote and all.
+const DROP_CUT: usize = 255;
+
+/// What the batch does to each file.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    /// Rotate to this viewer's up axis (an index into `TARGETS`).
+    Upright(usize),
+    /// Change the container only.
+    Convert,
+}
+
+impl Mode {
+    fn target(self) -> Option<&'static Target> {
+        match self {
+            Mode::Upright(t) => Some(&TARGETS[t]),
+            Mode::Convert => None,
+        }
+    }
+    fn id(self) -> &'static str {
+        self.target().map_or("convert", |t| t.id)
+    }
+}
+
+/// An output container. `ext: None` keeps each input's own format.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+struct Fmt {
+    ext: Option<&'static str>,
+    /// gsbox `-ov`; `None` lets gsbox write its newest.
+    version: Option<u32>,
+}
+
+impl Fmt {
+    fn words(self) -> String {
+        match (self.ext, self.version) {
+            (None, _) => "each file's own format".into(),
+            (Some(e), Some(v)) => format!("{e} v{v}"),
+            (Some(e), None) => e.to_string(),
+        }
+    }
+}
+
+/// Where a step of the conversation goes next.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Flow {
+    /// Same files, ask the viewer / format again.
+    Back,
+    /// Start over with new files.
+    Menu,
+    Quit,
+}
+
+/// A menu answer: a value, or a way out.
+enum Pick<T> {
+    Got(T),
+    Go(Flow),
+}
 
 fn main() {
     let ui = Ui::init();
-    let code = match run(&ui) {
-        Ok(()) => 0,
-        Err(e) => {
+    // A double-clicked exe that panics takes its window, and the reason, with
+    // it. Catch it so the pause below still happens.
+    let code = match std::panic::catch_unwind(|| run(&ui)) {
+        Ok(Ok(code)) => code,
+        Ok(Err(e)) => {
             println!("\n{}", ui.red(&format!("error: {e}")));
+            pause_if_owned(&ui);
             1
         }
+        Err(_) => {
+            println!("\n{}", ui.red("vground-drop hit an internal error (details above). Nothing was left half-written under a real name."));
+            pause_if_owned(&ui);
+            2
+        }
     };
+    std::process::exit(code);
+}
+
+/// Double-clicked or drag-dropped: Windows made a console just for us and will
+/// close it the instant we exit, taking the report with it.
+fn pause_if_owned(ui: &Ui) {
     if ui.owns_console && io::stdin().is_terminal() {
-        // Double-clicked or drag-dropped: Windows made a console just for us
-        // and will close it the instant we exit, taking the report with it.
         print!("\nPress Enter to close.");
         let _ = io::stdout().flush();
         let _ = io::stdin().lock().read_line(&mut String::new());
     }
-    std::process::exit(code);
 }
 
 struct Opts {
     inputs: Vec<PathBuf>,
-    target: Option<usize>,
-    /// `None` = not given; `Some(None)` = same as input; `Some(Some(ext))`.
-    format: Option<Option<&'static str>>,
+    mode: Option<Mode>,
+    format: Option<Fmt>,
     yes: bool,
     dry_run: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { inputs: vec![], target: None, format: None, yes: false, dry_run: false };
+    let mut o = Opts { inputs: vec![], mode: None, format: None, yes: false, dry_run: false };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -117,17 +204,25 @@ fn parse_args() -> Result<Opts, String> {
             }
             "-t" | "--target" => {
                 let v = argv.get(i + 1).ok_or("--target needs a value")?;
-                o.target = Some(
-                    target_from(v)
-                        .ok_or_else(|| format!("--target must be supersplat, yup or zup, got `{v}`"))?,
-                );
+                let t = target_from(v)
+                    .ok_or_else(|| format!("--target must be supersplat, yup or zup, got `{v}`"))?;
+                if o.mode == Some(Mode::Convert) {
+                    return Err("--target and --convert conflict: a conversion does not rotate".into());
+                }
+                o.mode = Some(Mode::Upright(t));
                 i += 1;
+            }
+            "-c" | "--convert" => {
+                if matches!(o.mode, Some(Mode::Upright(_))) {
+                    return Err("--target and --convert conflict: a conversion does not rotate".into());
+                }
+                o.mode = Some(Mode::Convert);
             }
             "-f" | "--format" => {
                 let v = argv.get(i + 1).ok_or("--format needs a value")?;
-                o.format = Some(
-                    format_from(v).ok_or_else(|| format!("--format must be same, ply, sog, spz or spx, got `{v}`"))?,
-                );
+                o.format = Some(format_from(v).ok_or_else(|| {
+                    format!("--format must be same, ply, sog, spz, spz3, spz2, spx, splat or glb, got `{v}`")
+                })?);
                 i += 1;
             }
             "--yes" => o.yes = true,
@@ -140,17 +235,34 @@ fn parse_args() -> Result<Opts, String> {
     Ok(o)
 }
 
-/// `Some(None)` keeps the input's format.
-fn format_from(s: &str) -> Option<Option<&'static str>> {
+/// A format by name, as `--format` and the menu both accept it.
+fn format_from(s: &str) -> Option<Fmt> {
+    let f = |ext, version| Some(Fmt { ext: Some(ext), version });
     match s.trim().trim_start_matches('.').to_lowercase().as_str() {
-        "" | "same" | "keep" | "1" => Some(None),
-        "ply" => Some(Some("ply")),
-        "sog" | "s" | "2" => Some(Some("sog")),
-        "spz" | "z" | "3" => Some(Some("spz")),
-        "spx" => Some(Some("spx")),
+        "same" | "keep" => Some(Fmt::default()),
+        "ply" => f("ply", None),
+        "sog" => f("sog", None),
+        "spz" | "spz4" | "spzv4" => f("spz", None),
+        "spz3" | "spzv3" => f("spz", Some(3)),
+        "spz2" | "spzv2" => f("spz", Some(2)),
+        "spx" => f("spx", None),
+        "splat" => f("splat", None),
+        "glb" | "gltf" => f("glb", None),
         _ => None,
     }
 }
+
+/// The format menu, in the order it is numbered.
+const FORMAT_MENU: [(&str, &str, &str); 8] = [
+    ("same", "keep", "each file stays in its own format (a .ply stays .ply: biggest, least loss)"),
+    ("sog", "SOG", "PlayCanvas / SuperSplat compressed, roughly 15-20x smaller, lossy"),
+    ("spz3", "SPZ v3", "Niantic compressed, roughly 10x smaller, lossy; the version most viewers read"),
+    ("spz", "SPZ v4", "the newest SPZ container, slightly smaller; older viewers may not read it yet"),
+    ("glb", "GLB", "glTF with KHR_gaussian_splatting; about the size of the ply"),
+    ("ply", "PLY", "standard 3DGS ply"),
+    ("spx", "SPX", "Reall3dViewer compressed, lossy"),
+    ("splat", "splat", "antimatter15 .splat: no view-dependent colour, lossy"),
+];
 
 fn target_from(s: &str) -> Option<usize> {
     match s.trim().to_lowercase().as_str() {
@@ -161,57 +273,165 @@ fn target_from(s: &str) -> Option<usize> {
     }
 }
 
-fn run(ui: &Ui) -> Result<(), String> {
-    let o = parse_args()?;
-    if o.yes && o.target.is_none() {
+fn mode_from(s: &str) -> Option<Mode> {
+    match s.trim().to_lowercase().as_str() {
+        "4" | "c" | "convert" => Some(Mode::Convert),
+        other => target_from(other).map(Mode::Upright),
+    }
+}
+
+/// The whole conversation. Returns the process exit code.
+///
+/// With `--yes`, `--dry-run` or no terminal it is one pass and out, as a
+/// script expects. Otherwise it is a loop in one window: files → what to do →
+/// format → plan → write → and back to whichever of those the user asks for.
+fn run(ui: &Ui) -> Result<i32, String> {
+    let mut o = parse_args()?;
+    let scripted = o.yes || o.dry_run || !has_person();
+    if o.yes && o.mode.is_none() {
         // A remembered interactive choice is not a decision a script made.
-        return Err("--yes needs --target supersplat|yup|zup".into());
+        return Err("--yes needs --target supersplat|yup|zup, or --convert".into());
+    }
+    if o.mode == Some(Mode::Convert) && scripted && o.format.is_none_or(|f| f.ext.is_none()) {
+        return Err("--convert needs --format (ply, sog, spz, spz3, spx, splat, glb)".into());
     }
     let vground = find_vground()?;
-    println!("{}", ui.bold("vground-drop — upright splats for your viewer"));
+    println!("{}", ui.bold("vground-drop — upright or convert splats for your viewer"));
 
-    // ── files ────────────────────────────────────────────────────────────────
-    let mut raw = o.inputs.clone();
-    if raw.is_empty() {
-        raw = ask_for_drops(ui)?;
+    let mut pending = std::mem::take(&mut o.inputs);
+    let mut unresolved = 0usize;
+    // What this drop's jobs have written so far. Going "back" re-reads the
+    // dropped folders, and without this the `scan.sog` just made from
+    // `scan.ply` would come back as a second input.
+    let mut made: Vec<PathBuf> = Vec::new();
+    'batch: loop {
+        made.clear();
+        // ── files ────────────────────────────────────────────────────────────
+        let raw = if !pending.is_empty() {
+            std::mem::take(&mut pending)
+        } else if scripted {
+            return Err("no files given (try --help)".into());
+        } else {
+            match ask_for_drops(ui) {
+                Some(v) => v,
+                None => break 'batch,
+            }
+        };
+        // What the files are searched for depends on the job (a conversion
+        // may take a _vground file, an upright run may not), so the raw drops
+        // are kept and expanded once the job is known.
+        'job: loop {
+            // ── what to do ───────────────────────────────────────────────────
+            let mode = match o.mode.take() {
+                Some(m) => m,
+                None => match ask_mode(ui, load_last_mode().unwrap_or(Mode::Upright(0))) {
+                    Pick::Got(m) => m,
+                    Pick::Go(Flow::Quit) => break 'batch,
+                    Pick::Go(_) => continue 'batch,
+                },
+            };
+            let mut files = expand(&raw, ui, mode);
+            files.retain(|f| !made.iter().any(|m| m.to_string_lossy().eq_ignore_ascii_case(&f.to_string_lossy())));
+            if files.is_empty() {
+                let msg = "no splat files found there (.ply .splat .spx .spz .sog .ksplat .glb)";
+                if scripted {
+                    return Err(msg.into());
+                }
+                println!("\n{}", ui.yellow(msg));
+                continue 'batch;
+            }
+            save_last_mode(mode);
+            // ── format ───────────────────────────────────────────────────────
+            let fmt = match o.format.take() {
+                Some(f) => f,
+                None if scripted => Fmt::default(),
+                None => match ask_format(ui, mode) {
+                    Pick::Got(f) => f,
+                    Pick::Go(Flow::Quit) => break 'batch,
+                    Pick::Go(Flow::Menu) => continue 'batch,
+                    Pick::Go(Flow::Back) => continue 'job,
+                },
+            };
+            let (flow, failed) = run_job(ui, &vground, &o, &files, mode, fmt, &mut made);
+            unresolved = failed;
+            if scripted {
+                break 'batch;
+            }
+            match flow {
+                Flow::Back => continue 'job,
+                Flow::Menu => continue 'batch,
+                Flow::Quit => break 'batch,
+            }
+        }
     }
-    let files = expand(&raw, ui);
-    if files.is_empty() {
-        return Err("no splat files found (.ply .splat .spx .spz .sog .ksplat .glb)".into());
+    if unresolved > 0 {
+        if scripted {
+            return Err(format!("{unresolved} file(s) failed to write"));
+        }
+        return Ok(1);
     }
+    Ok(0)
+}
 
-    // ── target ───────────────────────────────────────────────────────────────
-    let t = match o.target {
-        Some(t) => t,
-        None => ask_target(ui, load_last_target().unwrap_or(0))?,
-    };
-    let target = &TARGETS[t];
-    save_last_target(t);
-    let fmt: Option<&'static str> = match o.format {
-        Some(f) => f,
-        None if o.yes || o.dry_run || !io::stdin().is_terminal() => None,
-        None => ask_format(ui),
-    };
-    println!(
-        "\nTarget: {} (up = {}) — {}",
-        ui.bold(target.name),
-        target.axis,
-        target.who
-    );
+/// What a bare Enter does once a batch has been written.
+///
+/// `None` means Enter does nothing and the user has to pick a letter. The
+/// trade is between speed (Enter-Enter-Enter through a pile of batches) and
+/// not sliding past a failure nobody read.
+fn after_batch_default(_written: usize, failed: usize) -> Option<End> {
+    // TODO(you): this is a judgement call about how *you* work — see the
+    // note at the end of the session. Current rule: with failures on screen,
+    // Enter is inert; otherwise it starts the next batch.
+    if failed > 0 {
+        None
+    } else {
+        Some(End::Go(Flow::Menu))
+    }
+}
+
+/// A choice at the end-of-batch prompt.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum End {
+    Retry,
+    Go(Flow),
+}
+
+/// One batch with a fixed job: probe, plan, write, then the end-of-batch
+/// prompt. Returns where to go next and how many writes are still failed.
+fn run_job(
+    ui: &Ui,
+    vground: &Path,
+    o: &Opts,
+    files: &[PathBuf],
+    mode: Mode,
+    fmt: Fmt,
+    made: &mut Vec<PathBuf>,
+) -> (Flow, usize) {
+    let scripted = o.yes || o.dry_run || !has_person();
+    match mode.target() {
+        Some(t) => println!("\nTarget: {} (up = {}) — {}", ui.bold(t.name), t.axis, t.who),
+        None => println!("\n{} to {} — orientation is left exactly as it is", ui.bold("Convert"), fmt.words()),
+    }
 
     // ── probe: one vground dry run per file, ~1 s each for ply ──────────────
-    println!("\nEstimating ({} file{}) …", files.len(), if files.len() == 1 { "" } else { "s" });
-    let outputs = plan_outputs(&files, target, fmt);
+    let conv_outs = plan_outputs(files, None, fmt);
     let mut rows: Vec<Row> = Vec::new();
-    for (k, (f, out)) in files.iter().zip(outputs).enumerate() {
-        print!("  [{}/{}] {} ", k + 1, files.len(), short_name(f, 56));
-        let _ = io::stdout().flush();
-        let probe = probe(&vground, f, &out, target.axis);
-        let row = Row::new(f.clone(), out, probe, target);
-        println!("{}", ui.dim(&format!("{:.1}s", row.probe_secs)));
-        rows.push(row);
+    match mode.target() {
+        Some(target) => {
+            println!("\nEstimating ({} file{}) …", files.len(), if files.len() == 1 { "" } else { "s" });
+            let outputs = plan_outputs(files, Some(target), fmt);
+            for (k, ((f, out), conv)) in files.iter().zip(outputs).zip(conv_outs).enumerate() {
+                print!("  [{}/{}] {} ", k + 1, files.len(), short_name(f, 56));
+                let _ = io::stdout().flush();
+                let probe = probe(vground, f, &out, target.axis);
+                let row = Row::new(f.clone(), out, conv, probe, target);
+                println!("{}", ui.dim(&format!("{:.1}s", row.probe_secs)));
+                rows.push(row);
+            }
+            link_siblings(&mut rows, target);
+        }
+        None => rows.extend(files.iter().zip(conv_outs).map(|(f, out)| Row::convert(f.clone(), out, fmt))),
     }
-    link_siblings(&mut rows, target);
     if o.yes {
         for r in rows.iter_mut() {
             if matches!(&r.action, Action::Fixed(fx) if fx.guess) {
@@ -220,105 +440,185 @@ fn run(ui: &Ui) -> Result<(), String> {
             } else if r.soft && matches!(r.action, Action::Auto { .. }) {
                 r.action = Action::Skip;
                 r.why = "--yes skips an estimate that is worth a look — run without --yes to write it".into();
+            } else if r.action == Action::Convert && r.out().exists() {
+                // An upright output carries the _vground mark, so replacing
+                // one replaces our own work. `scan.spz` carries nothing.
+                r.action = Action::Skip;
+                r.why = format!("--yes never replaces an existing file: {}", short_name(r.out(), 60).trim_end());
             }
         }
     }
 
     // ── plan ─────────────────────────────────────────────────────────────────
     loop {
-        print_plan(ui, &rows, target);
+        print_plan(ui, &rows, mode, fmt);
         let n = rows.iter().filter(|r| r.action.writes()).count();
         if n == 0 {
             println!("\nNothing to write.");
-            if o.yes || o.dry_run || !io::stdin().is_terminal() {
-                return Ok(());
+            if scripted {
+                return (Flow::Quit, 0);
             }
         }
         if o.dry_run {
             println!("\n--dry-run: nothing written.");
-            return Ok(());
+            return (Flow::Quit, 0);
         }
         if o.yes {
             break;
         }
+        let nav = format!(
+            "{} change a file   {} other viewer/format   {} new files   {} quit  > ",
+            ui.bold("[number]"),
+            ui.bold("[b]"),
+            ui.bold("[m]"),
+            ui.bold("[q]")
+        );
         let prompt = if n > 0 {
-            format!(
-                "\n{} write {n} file{}   {} change a file   {} quit  > ",
-                ui.bold("[Enter]"),
-                if n == 1 { "" } else { "s" },
-                ui.bold("[number]"),
-                ui.bold("[q]")
-            )
+            format!("\n{} write {n} file{}   {nav}", ui.bold("[Enter]"), if n == 1 { "" } else { "s" })
         } else {
-            format!("\n{} change a file   {} quit  > ", ui.bold("[number]"), ui.bold("[q]"))
+            format!("\n{nav}")
         };
-        let Some(ans) = ask(&prompt) else { return Ok(()) }; // EOF: never write unasked
+        let Some(ans) = ask(&prompt) else { return (Flow::Quit, 0) }; // EOF: never write unasked
         let ans = ans.trim().to_lowercase();
         if ans.is_empty() && n > 0 {
             break;
         }
-        if ans == "q" || ans == "quit" {
-            return Ok(());
+        match ans.as_str() {
+            "q" | "quit" => return (Flow::Quit, 0),
+            "b" | "back" => return (Flow::Back, 0),
+            "m" | "menu" => return (Flow::Menu, 0),
+            _ => {}
         }
         match ans.parse::<usize>() {
             Ok(k) if k >= 1 && k <= rows.len() => {
-                edit_row(ui, &mut rows[k - 1], target);
-                refresh_reuse(&mut rows, target);
+                edit_row(ui, vground, &mut rows[k - 1], mode, fmt);
+                if let Some(t) = mode.target() {
+                    refresh_reuse(&mut rows, t);
+                }
             }
-            _ => println!("  {}", ui.yellow("type a file number from the table, Enter, or q")),
+            _ => println!("  {}", ui.yellow("type a file number from the table, Enter, b, m or q")),
         }
     }
 
-    // ── write ────────────────────────────────────────────────────────────────
-    let todo: Vec<usize> = (0..rows.len()).filter(|&k| rows[k].action.writes()).collect();
-    println!();
+    // ── write, and write again for as long as the user says retry ───────────
+    let mut todo: Vec<usize> = (0..rows.len()).filter(|&k| rows[k].action.writes()).collect();
     let mut written: Vec<PathBuf> = Vec::new();
-    let mut failed = 0;
-    for (j, &k) in todo.iter().enumerate() {
-        let r = &rows[k];
-        let label = format!("  [{}/{}] {}", j + 1, todo.len(), short_name(&r.output, 60));
-        match write_one(ui, &vground, r, target, &label) {
-            Ok(secs) => {
-                let size = std::fs::metadata(&r.output).map(|m| m.len()).unwrap_or(0);
-                println!(
-                    "\r{label}  {}  {}{}",
-                    ui.green("done"),
-                    ui.dim(&format!("{secs:.0}s, {}", human_bytes(size))),
-                    ui.eol()
-                );
-                written.push(r.output.clone());
-            }
-            Err(e) => {
-                failed += 1;
-                println!("\r{label}  {}{}", ui.red("FAILED"), ui.eol());
-                for line in e.lines().filter(|l| !l.trim().is_empty()).take(6) {
-                    println!("      {}", ui.dim(line));
+    loop {
+        println!();
+        let mut failed: Vec<usize> = Vec::new();
+        for (j, &k) in todo.iter().enumerate() {
+            let r = &rows[k];
+            let label = format!("  [{}/{}] {}", j + 1, todo.len(), short_name(r.out(), 60));
+            match write_one(ui, vground, r, mode, fmt, &label) {
+                Ok(secs) => {
+                    let size = std::fs::metadata(r.out()).map(|m| m.len()).unwrap_or(0);
+                    println!(
+                        "\r{label}  {}  {}{}",
+                        ui.green("done"),
+                        ui.dim(&format!("{secs:.0}s, {}", human_bytes(size))),
+                        ui.eol()
+                    );
+                    written.push(r.out().to_path_buf());
+                    made.push(r.out().to_path_buf());
+                }
+                Err(e) => {
+                    failed.push(k);
+                    println!("\r{label}  {}{}", ui.red("FAILED"), ui.eol());
+                    let (what, hint) = explain(&e);
+                    println!("      {}", ui.red(&what));
+                    if let Some(h) = hint {
+                        println!("      {}", ui.yellow(&h));
+                    }
                 }
             }
         }
-    }
 
-    println!(
-        "\n{} written{}.",
-        written.len(),
-        if failed > 0 { format!(", {} failed", failed) } else { String::new() }
-    );
-    for w in &written {
-        println!("  {}", w.display());
-    }
-    if let Some(first) = written.first() {
-        if io::stdin().is_terminal() && !o.yes {
-            if let Some(a) = ask(&format!("\n{} open the folder   {} done  > ", ui.bold("[o]"), ui.bold("[Enter]"))) {
-                if a.trim().eq_ignore_ascii_case("o") {
-                    reveal(first);
-                }
+        println!(
+            "\n{} written{}.",
+            written.len(),
+            if failed.is_empty() { String::new() } else { format!(", {} failed", failed.len()) }
+        );
+        for w in &written {
+            println!("  {}", w.display());
+        }
+        if scripted {
+            return (Flow::Quit, failed.len());
+        }
+
+        // ── what next ────────────────────────────────────────────────────────
+        let default = after_batch_default(written.len(), failed.len());
+        let choice = loop {
+            let mut p = String::from("\n");
+            let mut opt = |key: &str, text: &str, end: End| {
+                let key = if default == Some(end) { format!("[Enter/{key}]") } else { format!("[{key}]") };
+                p.push_str(&format!("{} {text}   ", ui.bold(&key)));
+            };
+            if !failed.is_empty() {
+                opt("r", &format!("retry the {} failed", failed.len()), End::Retry);
             }
+            opt("m", "new files", End::Go(Flow::Menu));
+            opt("b", "same files, other viewer/format", End::Go(Flow::Back));
+            opt("q", "quit", End::Go(Flow::Quit));
+            if !written.is_empty() {
+                p.push_str(&format!("{} open the folder   ", ui.bold("[o]")));
+            }
+            p.push_str("> ");
+            let Some(a) = ask(&p) else { break End::Go(Flow::Quit) };
+            match a.trim().to_lowercase().as_str() {
+                "" => match default {
+                    Some(d) => break d,
+                    None => println!("  {}", ui.yellow("something failed above — pick a letter")),
+                },
+                "r" | "retry" if !failed.is_empty() => break End::Retry,
+                "m" | "menu" | "n" => break End::Go(Flow::Menu),
+                "b" | "back" => break End::Go(Flow::Back),
+                "q" | "quit" => break End::Go(Flow::Quit),
+                "o" if !written.is_empty() => reveal(written.last().unwrap()),
+                _ => println!("  {}", ui.yellow("pick one of the letters above")),
+            }
+        };
+        match choice {
+            End::Retry => todo = failed,
+            End::Go(flow) => return (flow, failed.len()),
         }
     }
-    if failed > 0 {
-        return Err(format!("{failed} file(s) failed to write"));
-    }
-    Ok(())
+}
+
+/// Turn a failed run's stderr into one line of what happened and, where the
+/// cause is one the user can act on, one line of what to do about it.
+fn explain(err: &str) -> (String, Option<String>) {
+    let what = err
+        .lines()
+        .rev()
+        .find_map(|l| l.split_once("error: ").map(|(_, m)| m.trim().to_string()))
+        .or_else(|| err.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()))
+        .unwrap_or_else(|| "vground exited without saying why".into());
+    // gsbox logs its reason on a later line than the one vground's "error:"
+    // starts on; that reason is the useful half.
+    let what = match err.lines().rev().find_map(|l| l.split_once("[Error] ").map(|(_, m)| m.trim())) {
+        Some(g) if !what.contains(g) => format!("gsbox: {g}"),
+        _ => what,
+    };
+    let low = err.to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| low.contains(n));
+    let hint = if has(&["os error 32", "used by another process", "os error 5)", "access is denied", "could not rename"]) {
+        Some("The output file is probably open in a viewer, or the folder is read-only. Close it there, then retry.")
+    } else if has(&["os error 112", "not enough space", "no space left"]) {
+        Some("The disk is full. Free some space (compressed formats need far less), then retry.")
+    } else if has(&["gsbox not found", "could not run"]) {
+        Some("gsbox.exe must sit beside vground.exe, or VGROUND_GSBOX must point at it. Fix that, then retry.")
+    } else if has(&["no per-splat rotation/scale", "point cloud or mesh"]) {
+        Some("This file is a point cloud or mesh, not a Gaussian splat. Retrying will not help.")
+    } else if has(&["truncated", "ends before", "unexpected eof", "header not found"]) {
+        Some("The input looks incomplete or damaged. Re-copy or re-export it, then retry.")
+    } else if has(&["missing or empty"]) {
+        Some("gsbox wrote nothing. Check the output folder exists and is writable, then retry.")
+    } else if has(&["os error 3)", "os error 206", "cannot find the path"]) {
+        Some("The path may be too long for gsbox. Try a shorter folder or file name, then retry.")
+    } else {
+        None
+    };
+    (what, hint.map(str::to_string))
 }
 
 // ─── what each file gets ─────────────────────────────────────────────────────
@@ -329,6 +629,8 @@ enum Action {
     Auto { flip: bool },
     /// The input's up is exactly this direction (`--assume-up`).
     Fixed(Fixed),
+    /// Change the format, rotate nothing (`--convert`).
+    Convert,
     Skip,
 }
 
@@ -424,7 +726,12 @@ struct Probe {
 
 struct Row {
     input: PathBuf,
+    /// Where an upright copy goes (`…_<target>_vground.<ext>`).
     output: PathBuf,
+    /// Where a plain conversion goes. A different name on purpose: the
+    /// `_vground` mark means "already rotated", and an unrotated file wearing
+    /// it would be refused by every later upright run.
+    convert_out: PathBuf,
     probe: Probe,
     probe_secs: f64,
     good: bool,
@@ -440,10 +747,11 @@ struct Row {
 }
 
 impl Row {
-    fn new(input: PathBuf, output: PathBuf, (probe, probe_secs): (Probe, f64), t: &Target) -> Row {
+    fn new(input: PathBuf, output: PathBuf, convert_out: PathBuf, (probe, probe_secs): (Probe, f64), t: &Target) -> Row {
         let mut r = Row {
             input,
             output,
+            convert_out,
             probe,
             probe_secs,
             good: false,
@@ -455,6 +763,38 @@ impl Row {
         };
         r.assess(t);
         r
+    }
+
+    /// A row for a convert-only batch: nothing is probed, nothing is judged.
+    fn convert(input: PathBuf, out: PathBuf, fmt: Fmt) -> Row {
+        let mut r = Row {
+            input,
+            output: out.clone(),
+            convert_out: out,
+            probe: Probe::default(),
+            probe_secs: 0.0,
+            good: true,
+            soft: false,
+            reasons: vec![],
+            suggestion: None,
+            action: Action::Convert,
+            why: "convert only: orientation untouched".into(),
+        };
+        if !r.convert_changes(fmt) {
+            r.action = Action::Skip;
+            r.why = format!("already .{} — nothing to convert", ext_of(&r.input));
+        }
+        r
+    }
+
+    /// The file this row writes, given what it is set to do.
+    fn out(&self) -> &Path {
+        if self.action == Action::Convert { &self.convert_out } else { &self.output }
+    }
+
+    /// Would a conversion produce anything the input is not already?
+    fn convert_changes(&self, fmt: Fmt) -> bool {
+        ext_of(&self.convert_out) != ext_of(&self.input) || fmt.version.is_some()
     }
 
     /// AGENTS.md §4's gate, applied to one dry run. `good` means vground's own
@@ -720,25 +1060,43 @@ fn axis_index(a: &str) -> (usize, bool) {
     (i, neg)
 }
 
-fn output_for(input: &Path, t: &Target, fmt: Option<&str>) -> PathBuf {
+fn output_for(input: &Path, t: Option<&Target>, fmt: Fmt) -> PathBuf {
     named(input, t, fmt, "")
 }
 
-/// `<stem><extra>_<target>_vground.<ext>` beside the input, with the stem
-/// trimmed from the front when the viewer caps file-name length. The tail is
-/// what survives because that is where run names differ (timestamp, `_edited`).
-fn named(input: &Path, t: &Target, fmt: Option<&str>, extra: &str) -> PathBuf {
+fn ext_of(p: &Path) -> String {
+    p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// The output name beside the input.
+///
+/// Upright (`t` given): `<stem><extra>_<target>_vground.<ext>`.
+/// Conversion (`t` none): `<stem><extra>[_v<n>].<ext>`, or `…_converted.<ext>`
+/// when nothing else would tell it from the input.
+///
+/// The stem is trimmed from the front when the viewer caps file-name length.
+/// The tail is what survives because that is where run names differ
+/// (timestamp, `_edited`). A conversion has no viewer to ask, so it takes the
+/// tightest cap known — SuperSplat's 100 — rather than write a file the most
+/// likely consumer refuses.
+fn named(input: &Path, t: Option<&Target>, fmt: Fmt, extra: &str) -> PathBuf {
     let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let ext = match fmt {
+    let from = ext_of(input);
+    let ext = match fmt.ext {
         Some(f) => f.to_string(),
+        // gsbox cannot write ksplat; ply is the lossless choice.
+        None if from == "ksplat" => "ply".to_string(),
+        None => from.clone(),
+    };
+    let (suffix, max) = match t {
+        Some(t) => (format!("{extra}_{}{MARK}.{ext}", t.id), t.max_name),
         None => {
-            let e = input.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            // gsbox cannot write ksplat; ply is the lossless choice.
-            if e == "ksplat" { "ply".to_string() } else { e }
+            let ver = fmt.version.map(|v| format!("_v{v}")).unwrap_or_default();
+            let tag = if ext == from && ver.is_empty() && extra.is_empty() { "_converted" } else { "" };
+            (format!("{extra}{ver}{tag}.{ext}"), TARGETS[0].max_name)
         }
     };
-    let suffix = format!("{extra}_{}{MARK}.{ext}", t.id);
-    let stem = match t.max_name {
+    let stem = match max {
         Some(max) => {
             let room = max.saturating_sub(suffix.chars().count());
             let c: Vec<char> = stem.chars().collect();
@@ -768,22 +1126,25 @@ fn named(input: &Path, t: &Target, fmt: Option<&str>, extra: &str) -> PathBuf {
 /// Output paths for a batch, made unique: two inputs that would map onto one
 /// file (`scan.ply` and `scan.ksplat` both → `.ply`, or two long names that
 /// trim to the same tail) are told apart instead of overwriting each other.
-fn plan_outputs(files: &[PathBuf], t: &Target, fmt: Option<&str>) -> Vec<PathBuf> {
+/// A conversion can also land on another *input* of the batch (`scan.ply` →
+/// `scan.spz` with `scan.spz` dropped beside it); that is renamed too.
+fn plan_outputs(files: &[PathBuf], t: Option<&Target>, fmt: Fmt) -> Vec<PathBuf> {
     let same = |a: &Path, b: &Path| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
     let naive: Vec<PathBuf> = files.iter().map(|f| output_for(f, t, fmt)).collect();
     let mut outs = naive.clone();
     for k in 0..outs.len() {
         // Judged against the unrenamed list, so every member of a clash is
         // renamed, not all but the last.
-        if (0..naive.len()).any(|o| o != k && same(&naive[o], &naive[k])) {
-            let src = files[k].extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            outs[k] = named(&files[k], t, fmt, &format!("_{src}"));
+        let clash = (0..naive.len()).any(|o| o != k && same(&naive[o], &naive[k]));
+        let onto_input = files.iter().any(|f| same(f, &naive[k]));
+        if clash || onto_input {
+            outs[k] = named(&files[k], t, fmt, &format!("_{}", ext_of(&files[k])));
         }
     }
     // Whatever still collides (same extension, same trimmed tail) is numbered.
     for k in 0..outs.len() {
         let mut n = 2;
-        while (0..k).any(|o| same(&outs[o], &outs[k])) {
+        while (0..k).any(|o| same(&outs[o], &outs[k])) || files.iter().any(|f| same(f, &outs[k])) {
             outs[k] = named(&files[k], t, fmt, &format!("_{n}"));
             n += 1;
         }
@@ -880,25 +1241,38 @@ fn probe(vground: &Path, f: &Path, output: &Path, axis: &str) -> (Probe, f64) {
     (p, secs)
 }
 
-fn write_one(ui: &Ui, vground: &Path, r: &Row, t: &Target, label: &str) -> Result<f64, String> {
+fn write_one(ui: &Ui, vground: &Path, r: &Row, mode: Mode, fmt: Fmt, label: &str) -> Result<f64, String> {
     // Write beside the target under a temporary name and rename on success: a
     // failed or interrupted gsbox run must not leave a truncated file under
     // the real name, nor destroy a good output from an earlier run.
-    let ext = r.output.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-    let stem = r.output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let partial = r.output.with_file_name(format!("{stem}.partial.{ext}"));
+    let out = r.out();
+    let ext = out.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let partial = out.with_file_name(format!("{stem}.partial.{ext}"));
+    // A window closed mid-write leaves one of these behind; it is ours.
+    let _ = std::fs::remove_file(&partial);
+    if !r.input.is_file() {
+        return Err(format!("error: the input is no longer there: {}", r.input.display()));
+    }
     let mut cmd = Command::new(vground);
-    cmd.arg(&r.input).arg("-o").arg(&partial).args(["--up-axis", t.axis]);
-    match &r.action {
-        Action::Auto { flip } => {
+    cmd.arg(&r.input).arg("-o").arg(&partial);
+    if let (Some(_), Some(v)) = (fmt.ext, fmt.version) {
+        cmd.arg("--out-version").arg(v.to_string());
+    }
+    match (&r.action, mode.target()) {
+        (Action::Convert, _) => {
+            cmd.arg("--convert");
+        }
+        (Action::Auto { flip }, Some(t)) => {
+            cmd.args(["--up-axis", t.axis]);
             if *flip {
                 cmd.arg("--flip");
             }
         }
-        Action::Fixed(fx) => {
-            cmd.arg("--assume-up").arg(fx.arg());
+        (Action::Fixed(fx), Some(t)) => {
+            cmd.args(["--up-axis", t.axis]).arg("--assume-up").arg(fx.arg());
         }
-        Action::Skip => unreachable!(),
+        _ => return Err("error: this row has nothing to write (internal)".into()),
     }
     let mut child = cmd
         .stdin(Stdio::null())
@@ -919,8 +1293,11 @@ fn write_one(ui: &Ui, vground: &Path, r: &Row, t: &Target, label: &str) -> Resul
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
             break s;
         }
-        print!("\r{label}  {}{}", ui.dim(&format!("writing… {:.0}s", t0.elapsed().as_secs_f64())), ui.eol());
-        let _ = io::stdout().flush();
+        // A ticking counter is for eyes; in a log it is a wall of repeats.
+        if ui.tty {
+            print!("\r{label}  {}{}", ui.dim(&format!("writing… {:.0}s", t0.elapsed().as_secs_f64())), ui.eol());
+            let _ = io::stdout().flush();
+        }
         std::thread::sleep(Duration::from_millis(250));
     };
     let err = reader.join().unwrap_or_default();
@@ -928,24 +1305,33 @@ fn write_one(ui: &Ui, vground: &Path, r: &Row, t: &Target, label: &str) -> Resul
         let _ = std::fs::remove_file(&partial);
         return Err(err);
     }
-    if let Err(e) = std::fs::rename(&partial, &r.output) {
+    // Exit 0 with no file behind it is not a success.
+    if std::fs::metadata(&partial).map(|m| m.len()).unwrap_or(0) == 0 {
         let _ = std::fs::remove_file(&partial);
-        return Err(format!("wrote the file but could not rename it into place: {e}"));
+        return Err(format!("{err}\nerror: vground reported success but the output is missing or empty"));
+    }
+    if let Err(e) = std::fs::rename(&partial, out) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("error: wrote the file but could not rename it into place: {e}"));
     }
     Ok(t0.elapsed().as_secs_f64())
 }
 
 // ─── the plan table ──────────────────────────────────────────────────────────
 
-fn print_plan(ui: &Ui, rows: &[Row], t: &Target) {
-    println!("\n{}", ui.bold(&format!("Plan — {} ({}-up)", t.name, t.axis)));
+fn print_plan(ui: &Ui, rows: &[Row], mode: Mode, fmt: Fmt) {
+    let t = mode.target();
+    match t {
+        Some(t) => println!("\n{}", ui.bold(&format!("Plan — {} ({}-up)", t.name, t.axis))),
+        None => println!("\n{}", ui.bold(&format!("Plan — convert to {}, no rotation", fmt.words()))),
+    }
     let is = |r: &Row, exts: &[&str]| {
-        r.action.writes() && r.output.extension().is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+        r.action.writes() && r.out().extension().is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
     };
-    if rows.iter().any(|r| is(r, &["sog", "spz", "spx"])) {
+    if rows.iter().any(|r| is(r, &["sog", "spz", "spx", "splat"])) {
         println!(
             "{}",
-            ui.dim("Note: sog/spz/spx are lossy: positions go onto a fixed-point grid and colour/SH are quantised.\n      Keep the originals as masters.")
+            ui.dim("Note: sog/spz/spx/splat are lossy: positions go onto a fixed-point grid and colour/SH are quantised.\n      Keep the originals as masters.")
         );
     }
     if rows.iter().any(|r| is(r, &["ply"])) {
@@ -963,9 +1349,21 @@ fn print_plan(ui: &Ui, rows: &[Row], t: &Target) {
             ),
             Action::Fixed(fx) if fx.is_axis() => (
                 ui.cyan(" FIXED"),
-                format!("{}-up → {}-up, exact {:.0}°", fx.name, t.axis, fx.turn(t)),
+                t.map(|t| format!("{}-up → {}-up, exact {:.0}°", fx.name, t.axis, fx.turn(t))).unwrap_or_default(),
             ),
-            Action::Fixed(fx) => (ui.cyan(" REUSE"), format!("{} → {}-up, turn {:.1}°", fx.name, t.axis, fx.turn(t))),
+            Action::Fixed(fx) => (
+                ui.cyan(" REUSE"),
+                t.map(|t| format!("{} → {}-up, turn {:.1}°", fx.name, t.axis, fx.turn(t))).unwrap_or_default(),
+            ),
+            Action::Convert => (
+                ui.cyan(" CONV "),
+                format!(
+                    ".{} → .{}{}, not rotated",
+                    ext_of(&r.input),
+                    ext_of(r.out()),
+                    fmt.version.map(|v| format!(" v{v}")).unwrap_or_default()
+                ),
+            ),
             Action::Skip if r.probe.error.is_some() => (ui.red(" ERROR"), String::new()),
             Action::Skip => (ui.dim(" SKIP "), String::new()),
         };
@@ -977,7 +1375,9 @@ fn print_plan(ui: &Ui, rows: &[Row], t: &Target) {
             detail
         );
         println!("        {}", ui.dim(&r.why));
-        if !r.good && r.probe.error.is_none() {
+        if r.action == Action::Convert {
+            // Nothing about the estimate bears on a file that is not rotated.
+        } else if !r.good && r.probe.error.is_none() {
             let head = if matches!(r.action, Action::Auto { .. }) && r.soft {
                 "auto, but worth a look:".to_string()
             } else if matches!(r.action, Action::Auto { .. }) {
@@ -999,74 +1399,108 @@ fn print_plan(ui: &Ui, rows: &[Row], t: &Target) {
             }
         }
         if r.action.writes() {
-            let full = format!(
-                "{}_{}{MARK}",
-                r.input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-                t.id
-            );
-            let got = r.output.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let name = r.output.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            if got != full {
+            let out = r.out();
+            let name = out.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            // The name is shown whenever it is not simply the expected one:
+            // trimmed for a viewer's cap, renamed to dodge a clash, or — for
+            // a conversion — always, since there is no tag to predict it by.
+            let expected = t.map(|t| {
+                format!("{}_{}{MARK}", r.input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), t.id)
+            });
+            let got = out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            if r.action == Action::Convert || expected.as_deref() != Some(got.as_str()) {
                 println!("        {}", ui.dim(&format!("-> {name}  ({} chars)", name.chars().count())));
-            } else if r.output.extension() != r.input.extension() {
-                println!("        {}", ui.dim(&format!("-> .{}", r.output.extension().unwrap_or_default().to_string_lossy())));
+            } else if out.extension() != r.input.extension() {
+                println!("        {}", ui.dim(&format!("-> .{}", out.extension().unwrap_or_default().to_string_lossy())));
             }
-        }
-        if r.action.writes() && r.output.exists() {
-            println!("        {}", ui.yellow(&format!("will overwrite {}", short_name(&r.output, 60))));
+            if out.exists() {
+                println!("        {}", ui.yellow(&format!("will overwrite {}", short_name(out, 60).trim_end())));
+            }
         }
     }
 }
 
-fn edit_row(ui: &Ui, r: &mut Row, t: &Target) {
-    println!("\n  {}", ui.bold(&short_name(&r.input, 70)));
-    if r.probe.error.is_some() {
-        println!("  {}", ui.red("vground could not read this file; it can only be skipped."));
-        return;
+fn edit_row(ui: &Ui, vground: &Path, r: &mut Row, mode: Mode, fmt: Fmt) {
+    println!("\n  {}", ui.bold(short_name(&r.input, 70).trim_end()));
+    let t = mode.target();
+    let failed = r.probe.error.is_some();
+    let can_convert = r.convert_changes(fmt);
+    // Orientation choices need a target to turn towards and a file vground
+    // could read.
+    let orient = t.filter(|_| !failed);
+    if let Some(e) = &r.probe.error {
+        let (what, hint) = explain(e);
+        println!("  {}", ui.red(&format!("vground could not read this file: {what}")));
+        if let Some(h) = hint {
+            println!("  {}", ui.yellow(&h));
+        }
+        if t.is_some() {
+            println!("    {}  try reading it again", ui.bold("p"));
+        }
     }
-    println!("    {}  auto ({:.1}° turn{})", ui.bold("a"), r.probe.angle, if r.good { "" } else if r.soft { ", worth a look" } else { ", not trusted" });
-    println!("    {}  auto, upside-down fixed (--flip)", ui.bold("f"));
-    println!("    {}  the file is Z-up        (Spirula, Blender, CloudCompare)", ui.bold("z"));
-    println!("    {}  the file is Y-up        (glTF, three.js)", ui.bold("y"));
-    println!("   {}  the file is Y-down      (raw COLMAP / INRIA 3DGS output)", ui.bold("-y"));
-    println!("   {}  the file is Z-down", ui.bold("-z"));
     let reuse = r.suggestion.as_ref().filter(|(fx, _)| !fx.is_axis()).cloned();
-    if let Some((fx, _)) = &reuse {
-        println!("    {}  reuse {} ({:.1}° turn)", ui.bold("r"), fx.name, fx.turn(t));
+    if let Some(t) = orient {
+        println!("    {}  auto ({:.1}° turn{})", ui.bold("a"), r.probe.angle, if r.good { "" } else if r.soft { ", worth a look" } else { ", not trusted" });
+        println!("    {}  auto, upside-down fixed (--flip)", ui.bold("f"));
+        println!("    {}  the file is Z-up        (Spirula, Blender, CloudCompare)", ui.bold("z"));
+        println!("    {}  the file is Y-up        (glTF, three.js)", ui.bold("y"));
+        println!("   {}  the file is Y-down      (raw COLMAP / INRIA 3DGS output)", ui.bold("-y"));
+        println!("   {}  the file is Z-down", ui.bold("-z"));
+        if let Some((fx, _)) = &reuse {
+            println!("    {}  reuse {} ({:.1}° turn)", ui.bold("r"), fx.name, fx.turn(t));
+        }
+    }
+    if can_convert {
+        println!("    {}  leave it as it lies, just convert to .{}", ui.bold("c"), ext_of(&r.convert_out));
+    } else if t.is_some() {
+        println!("    {}", ui.dim("(to convert without rotating, go back [b] and pick an output format)"));
     }
     println!("    {}  skip", ui.bold("s"));
     let Some(a) = ask("  > ") else { return };
     let a = a.trim().to_lowercase();
-    let fixed = |axis: &str, r: &mut Row| {
-        r.action = Action::Fixed(Fixed::axis(axis));
-        r.why = format!("fixed: you said the file is {axis}-up");
-        if fixed_angle(axis, t.axis) < NOTHING_TO_DO_DEG {
-            r.why.push_str(&format!(" — already {}-up, so this rewrite changes nothing but quality", t.axis));
+    match (a.as_str(), orient) {
+        ("s", _) => {
+            r.action = Action::Skip;
+            r.why = "skipped by you".into();
         }
-    };
-    match a.as_str() {
-        "r" if reuse.is_some() => {
+        ("c", _) if can_convert => {
+            r.action = Action::Convert;
+            r.why = "convert only, chosen by you: orientation untouched".into();
+        }
+        ("p", _) if failed && t.is_some() => {
+            let t = t.unwrap();
+            print!("  reading… ");
+            let _ = io::stdout().flush();
+            let (probe, secs) = probe(vground, &r.input, &r.output, t.axis);
+            println!("{}", ui.dim(&format!("{secs:.1}s")));
+            r.probe = probe;
+            r.probe_secs = secs;
+            r.action = Action::Skip;
+            r.suggestion = None;
+            r.assess(t);
+            if r.probe.error.is_some() {
+                println!("  {}", ui.red("still unreadable"));
+            }
+        }
+        ("r", Some(_)) if reuse.is_some() => {
             let (fx, why) = reuse.unwrap();
             r.action = Action::Fixed(fx);
             r.why = format!("fixed: {why}");
         }
-        "a" => {
+        ("a", Some(_)) => {
             r.action = Action::Auto { flip: false };
             r.why = format!("auto: {}", source_words(&r.probe));
         }
-        "f" => {
+        ("f", Some(_)) => {
             r.action = Action::Auto { flip: true };
             r.why = "auto, flipped by you".into();
         }
-        "z" => fixed("z", r),
-        "y" => fixed("y", r),
-        "-y" => fixed("-y", r),
-        "-z" => fixed("-z", r),
-        "x" => fixed("x", r),
-        "-x" => fixed("-x", r),
-        "s" => {
-            r.action = Action::Skip;
-            r.why = "skipped by you".into();
+        (axis @ ("z" | "y" | "-y" | "-z" | "x" | "-x"), Some(t)) => {
+            r.action = Action::Fixed(Fixed::axis(axis));
+            r.why = format!("fixed: you said the file is {axis}-up");
+            if fixed_angle(axis, t.axis) < NOTHING_TO_DO_DEG {
+                r.why.push_str(&format!(" — already {}-up, so this rewrite changes nothing but quality", t.axis));
+            }
         }
         _ => println!("  {}", ui.yellow("unchanged")),
     }
@@ -1074,17 +1508,17 @@ fn edit_row(ui: &Ui, r: &mut Row, t: &Target) {
 
 // ─── input gathering ─────────────────────────────────────────────────────────
 
-fn ask_for_drops(ui: &Ui) -> Result<Vec<PathBuf>, String> {
-    if !io::stdin().is_terminal() {
-        return Err("no files given (try --help)".into());
-    }
+/// Collect dropped paths until an empty Enter. `None` means the user quit.
+fn ask_for_drops(ui: &Ui) -> Option<Vec<PathBuf>> {
     println!(
         "\nDrag splat files or folders into this window and press Enter.\n{}",
-        ui.dim("(more drops add to the list; an empty Enter starts)")
+        ui.dim("(more drops add to the list; an empty Enter starts; q quits)")
     );
     let mut all = Vec::new();
     loop {
-        let Some(line) = ask("> ") else { break };
+        let Some(line) = ask("> ") else {
+            return if all.is_empty() { None } else { Some(all) };
+        };
         let line = line.trim();
         if line.is_empty() {
             if all.is_empty() {
@@ -1092,21 +1526,74 @@ fn ask_for_drops(ui: &Ui) -> Result<Vec<PathBuf>, String> {
             }
             break;
         }
-        let got = split_drop(line);
-        let mut added = 0;
-        for p in got {
+        if all.is_empty() && (line.eq_ignore_ascii_case("q") || line.eq_ignore_ascii_case("quit")) {
+            return None;
+        }
+        let before = all.len();
+        for p in split_drop(line) {
             if p.exists() {
                 all.push(p);
-                added += 1;
-            } else {
-                println!("  {}", ui.yellow(&format!("not found: {}", p.display())));
+                continue;
+            }
+            let long = p.to_string_lossy().chars().count() >= DROP_CUT;
+            let found = if long { complete_cut_path(&p) } else { vec![] };
+            match found.len() {
+                0 => {
+                    println!("  {}", ui.yellow(&format!("not found: {}", p.display())));
+                    if long {
+                        println!(
+                            "  {}",
+                            ui.yellow("That path is long enough that the console cut it when you dropped it (it stops at 259\n  characters). Paste the full path instead: Shift+right-click the file → Copy as path.")
+                        );
+                    }
+                }
+                1 => {
+                    println!(
+                        "  {}",
+                        ui.dim(&format!("the console cut that drop at 259 characters; completed it to {}", short_name(&found[0], 60).trim_end()))
+                    );
+                    all.extend(found);
+                }
+                _ => {
+                    println!("  {}", ui.yellow("the console cut that drop at 259 characters; these all start with what was left:"));
+                    for (k, f) in found.iter().enumerate() {
+                        println!("    {}  {}", ui.bold(&(k + 1).to_string()), short_name(f, 70).trim_end());
+                    }
+                    let pick = ask("  which? (numbers, Enter = all, n = none) > ").unwrap_or_default();
+                    let pick = pick.trim().to_lowercase();
+                    if pick.is_empty() {
+                        all.extend(found);
+                    } else if pick != "n" {
+                        for k in pick.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse::<usize>().ok()) {
+                            if let Some(f) = k.checked_sub(1).and_then(|k| found.get(k)) {
+                                all.push(f.clone());
+                            }
+                        }
+                    }
+                }
             }
         }
-        if added > 0 {
+        if all.len() > before {
             println!("  {}", ui.dim(&format!("{} item(s) queued — drop more or press Enter", all.len())));
         }
     }
-    Ok(all)
+    Some(all)
+}
+
+/// A dropped path the console cut short: what, in its folder, starts with the
+/// part that survived? Splat files and folders only.
+fn complete_cut_path(p: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return vec![] };
+    let prefix = name.to_string_lossy().to_lowercase();
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let mut hits: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|q| q.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with(&prefix)))
+        .filter(|q| q.is_dir() || (is_splat(q) && !is_partial(q)))
+        .collect();
+    hits.sort();
+    hits
 }
 
 /// Split a dropped/pasted line into paths. Explorer quotes paths containing
@@ -1154,29 +1641,40 @@ fn is_splat(p: &Path) -> bool {
     EXTS.contains(&ext.as_str())
 }
 
+/// A half-written file from a run that was interrupted.
+fn is_partial(p: &Path) -> bool {
+    p.file_stem().map(|s| s.to_string_lossy().to_lowercase().ends_with(".partial")).unwrap_or(false)
+}
+
 fn is_output(p: &Path) -> bool {
     p.file_stem().map(|s| s.to_string_lossy().to_lowercase().ends_with(MARK)).unwrap_or(false)
 }
 
-fn expand(raw: &[PathBuf], ui: &Ui) -> Vec<PathBuf> {
+/// Dropped items → the splat files to work on. An upright batch leaves
+/// `_vground` files out (they are already rotated); a conversion takes them.
+fn expand(raw: &[PathBuf], ui: &Ui, mode: Mode) -> Vec<PathBuf> {
+    let take_outputs = mode == Mode::Convert;
     let mut out: Vec<PathBuf> = Vec::new();
     for p in raw {
         if p.is_dir() {
             let before = out.len();
-            walk(p, 4, &mut out);
+            walk(p, 4, take_outputs, &mut out);
             if out.len() == before {
                 println!("  {}", ui.yellow(&format!("no splats in {}", p.display())));
             }
         } else if p.is_file() {
             if !is_splat(p) {
-                println!("  {}", ui.yellow(&format!("not a splat format, skipped: {}", short_name(p, 60))));
-            } else if is_output(p) {
-                println!("  {}", ui.yellow(&format!("already a vground output, skipped: {}", short_name(p, 60))));
+                println!("  {}", ui.yellow(&format!("not a splat format, skipped: {}", short_name(p, 60).trim_end())));
+            } else if is_output(p) && !take_outputs {
+                println!(
+                    "  {}",
+                    ui.yellow(&format!("already a vground output, skipped (convert-only would take it): {}", short_name(p, 60).trim_end()))
+                );
             } else {
                 out.push(p.clone());
             }
         } else {
-            println!("  {}", ui.yellow(&format!("not found: {}", p.display())));
+            println!("  {}", ui.yellow(&format!("not found (moved or deleted?): {}", p.display())));
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -1184,51 +1682,92 @@ fn expand(raw: &[PathBuf], ui: &Ui) -> Vec<PathBuf> {
     out
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn walk(dir: &Path, depth: usize, take_outputs: bool, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
         if p.is_dir() {
             if depth > 0 {
-                walk(&p, depth - 1, out);
+                walk(&p, depth - 1, take_outputs, out);
             }
-        } else if is_splat(&p) && !is_output(&p) {
+        } else if is_splat(&p) && !is_partial(&p) && (take_outputs || !is_output(&p)) {
             out.push(p);
         }
     }
 }
 
-fn ask_target(ui: &Ui, default: usize) -> Result<usize, String> {
-    println!("\nWhich viewer are you opening next?");
+fn ask_mode(ui: &Ui, default: Mode) -> Pick<Mode> {
+    println!("\nWhat should happen to them?");
+    let star = |on: bool| if on { ui.bold("*") } else { " ".into() };
     for (k, t) in TARGETS.iter().enumerate() {
-        let mark = if k == default { ui.bold("*") } else { " ".into() };
-        println!("  {mark}{}  {:<11} {}", ui.bold(&(k + 1).to_string()), t.name, ui.dim(t.who));
+        println!(
+            "  {}{}  {:<13}{}",
+            star(default == Mode::Upright(k)),
+            ui.bold(&(k + 1).to_string()),
+            t.name,
+            ui.dim(&format!("put upright for {}", t.who.trim_start_matches("also ")))
+        );
     }
+    println!(
+        "  {}{}  {:<13}{}",
+        star(default == Mode::Convert),
+        ui.bold("4"),
+        "Convert only",
+        ui.dim("change the format, leave the orientation exactly as it is")
+    );
+    let name = default.target().map_or("Convert only", |t| t.name);
     loop {
-        let Some(a) = ask(&format!("  [Enter = {}] > ", TARGETS[default].name)) else {
-            return Ok(default);
-        };
-        if a.trim().is_empty() {
-            return Ok(default);
-        }
-        match target_from(&a) {
-            Some(t) => return Ok(t),
-            None => println!("  {}", ui.yellow("1, 2 or 3")),
+        let prompt = format!("  [Enter = {name}]   {} new files   {} quit  > ", ui.bold("[m]"), ui.bold("[q]"));
+        let Some(a) = ask(&prompt) else { return Pick::Got(default) };
+        match a.trim().to_lowercase().as_str() {
+            "" => return Pick::Got(default),
+            "q" | "quit" => return Pick::Go(Flow::Quit),
+            "m" | "menu" | "b" | "back" => return Pick::Go(Flow::Menu),
+            other => match mode_from(other) {
+                Some(m) => return Pick::Got(m),
+                None => println!("  {}", ui.yellow("1, 2, 3 or 4")),
+            },
         }
     }
 }
 
-fn ask_format(ui: &Ui) -> Option<&'static str> {
+fn ask_format(ui: &Ui, mode: Mode) -> Pick<Fmt> {
+    // "Keep" is the default for an upright copy and meaningless for a
+    // conversion, so there it is not offered and nothing is the default.
+    let keep = mode != Mode::Convert;
     println!("\nOutput format?");
-    println!("  {}{}  keep the input's format {}", ui.bold("*"), ui.bold("1"), ui.dim("(a .ply stays .ply: biggest, least loss)"));
-    println!("   {}  SOG  {}", ui.bold("2"), ui.dim("PlayCanvas / SuperSplat compressed, roughly 15-20x smaller, lossy"));
-    println!("   {}  SPZ  {}", ui.bold("3"), ui.dim("Niantic compressed, roughly 10x smaller, lossy"));
+    for (k, (_, name, note)) in FORMAT_MENU.iter().enumerate() {
+        if k == 0 && !keep {
+            continue;
+        }
+        let star = if k == 0 { ui.bold("*") } else { " ".into() };
+        println!("  {star}{}  {:<7}{}", ui.bold(&(k + 1).to_string()), name, ui.dim(note));
+    }
     loop {
-        let Some(a) = ask("  [Enter = keep] > ") else { return None };
-        match format_from(&a) {
-            Some(f) => return f,
-            None => println!("  {}", ui.yellow("1, 2 or 3")),
+        let prompt = format!(
+            "  [{}]   {} back   {} quit  > ",
+            if keep { "Enter = keep" } else { "2-8" },
+            ui.bold("[b]"),
+            ui.bold("[q]")
+        );
+        let Some(a) = ask(&prompt) else {
+            return if keep { Pick::Got(Fmt::default()) } else { Pick::Go(Flow::Quit) };
+        };
+        let a = a.trim().to_lowercase();
+        let picked = match a.as_str() {
+            "" if keep => Some(Fmt::default()),
+            "q" | "quit" => return Pick::Go(Flow::Quit),
+            "b" | "back" => return Pick::Go(Flow::Back),
+            "m" | "menu" => return Pick::Go(Flow::Menu),
+            other => match other.parse::<usize>() {
+                Ok(n) => n.checked_sub(1).and_then(|k| FORMAT_MENU.get(k)).and_then(|(key, _, _)| format_from(key)),
+                Err(_) => format_from(other),
+            },
+        };
+        match picked {
+            Some(f) if keep || f.ext.is_some() => return Pick::Got(f),
+            _ => println!("  {}", ui.yellow(if keep { "a number from 1 to 8" } else { "a number from 2 to 8" })),
         }
     }
 }
@@ -1238,20 +1777,28 @@ fn config_path() -> Option<PathBuf> {
     Some(PathBuf::from(base).join("vground").join("drop-target.txt"))
 }
 
-fn load_last_target() -> Option<usize> {
-    target_from(&std::fs::read_to_string(config_path()?).ok()?)
+fn load_last_mode() -> Option<Mode> {
+    mode_from(&std::fs::read_to_string(config_path()?).ok()?)
 }
 
-fn save_last_target(t: usize) {
+fn save_last_mode(m: Mode) {
     if let Some(p) = config_path() {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        let _ = std::fs::write(p, TARGETS[t].id);
+        let _ = std::fs::write(p, m.id());
     }
 }
 
 // ─── small helpers ───────────────────────────────────────────────────────────
+
+/// Is someone there to answer prompts? A terminal, normally. Setting
+/// `VGROUND_DROP_PROMPT` says a piped stdin is a person too — that is how the
+/// conversation is driven end to end in testing, and how another front-end
+/// could drive it.
+fn has_person() -> bool {
+    io::stdin().is_terminal() || std::env::var_os("VGROUND_DROP_PROMPT").is_some()
+}
 
 /// Print a prompt and read a line; `None` at end of input.
 fn ask(prompt: &str) -> Option<String> {
@@ -1315,6 +1862,8 @@ fn reveal(p: &Path) {
 // ─── console ─────────────────────────────────────────────────────────────────
 
 struct Ui {
+    /// stdout is a console, not a file or a pipe.
+    tty: bool,
     color: bool,
     owns_console: bool,
 }
@@ -1323,7 +1872,7 @@ impl Ui {
     fn init() -> Ui {
         let tty = io::stdout().is_terminal();
         let color = tty && std::env::var_os("NO_COLOR").is_none() && console::enable_vt();
-        Ui { color, owns_console: console::owns_console() }
+        Ui { tty, color, owns_console: console::owns_console() }
     }
     fn paint(&self, code: &str, s: &str) -> String {
         if self.color {
@@ -1620,7 +2169,7 @@ mod tests {
             horiz_frac: 0.18,
             ..Default::default()
         };
-        let row = |p: Probe| Row::new(PathBuf::from("a.ply"), PathBuf::from("b.ply"), (p, 0.0), &TARGETS[0]);
+        let row = |p: Probe| Row::new(PathBuf::from("a.ply"), PathBuf::from("b.ply"), PathBuf::from("c.ply"), (p, 0.0), &TARGETS[0]);
         let mut r = row(walk(24.4));
         r.default_action(&TARGETS[0]);
         assert!(!r.good && r.soft, "cautioned rows must not lend their floor");
@@ -1643,16 +2192,17 @@ mod tests {
 
     #[test]
     fn outputs_are_tagged_and_guarded() {
-        let o = output_for(Path::new(r"D:\s\scan.ply"), &TARGETS[0], None);
+        let keep = Fmt::default();
+        let o = output_for(Path::new(r"D:\s\scan.ply"), Some(&TARGETS[0]), keep);
         assert_eq!(o, PathBuf::from(r"D:\s\scan_supersplat_vground.ply"));
         assert!(is_output(&o));
-        assert_eq!(output_for(Path::new("a.ksplat"), &TARGETS[2], None), PathBuf::from("a_zup_vground.ply"));
+        assert_eq!(output_for(Path::new("a.ksplat"), Some(&TARGETS[2]), keep), PathBuf::from("a_zup_vground.ply"));
     }
 
     #[test]
     fn colliding_outputs_keep_their_source_extension() {
         let files = [PathBuf::from(r"D:\s\scan.ply"), PathBuf::from(r"D:\s\scan.ksplat"), PathBuf::from(r"D:\s\b.spz")];
-        let o = plan_outputs(&files, &TARGETS[0], None);
+        let o = plan_outputs(&files, Some(&TARGETS[0]), Fmt::default());
         assert_eq!(o[0], PathBuf::from(r"D:\s\scan_ply_supersplat_vground.ply"));
         assert_eq!(o[1], PathBuf::from(r"D:\s\scan_ksplat_supersplat_vground.ply"));
         assert_eq!(o[2], PathBuf::from(r"D:\s\b_supersplat_vground.spz"));
@@ -1669,27 +2219,109 @@ mod tests {
     #[test]
     fn supersplat_names_fit_100_chars_and_keep_the_tail() {
         let long = r"D:\o\2026-11-29-2309_Alpha Bravos Car_(26-20261129T230910Z-1-001)_dataset_2_20261130-170005_edited.ply";
-        let o = output_for(Path::new(long), &TARGETS[0], Some("sog"));
+        let o = output_for(Path::new(long), Some(&TARGETS[0]), format_from("sog").unwrap());
         let n = o.file_name().unwrap().to_string_lossy().into_owned();
         assert!(n.chars().count() <= 100, "{} {n}", n.chars().count());
         assert!(n.ends_with("_20261130-170005_edited_supersplat_vground.sog"), "{n}");
         assert!(n.chars().next().unwrap().is_alphanumeric());
         // No cap for the other targets.
-        assert!(output_for(Path::new(long), &TARGETS[2], None).file_name().unwrap().len() > 100);
+        assert!(output_for(Path::new(long), Some(&TARGETS[2]), Fmt::default()).file_name().unwrap().len() > 100);
         // Two names that trim to the same tail are numbered apart.
         let a = format!(r"D:\o\A{}.ply", "x".repeat(120));
         let b = format!(r"D:\o\B{}.ply", "x".repeat(120));
-        let v = plan_outputs(&[PathBuf::from(a), PathBuf::from(b)], &TARGETS[0], None);
+        let v = plan_outputs(&[PathBuf::from(a), PathBuf::from(b)], Some(&TARGETS[0]), Fmt::default());
         assert_ne!(v[0], v[1]);
         assert!(v.iter().all(|p| p.file_name().unwrap().len() <= 100));
     }
 
     #[test]
     fn formats_parse() {
-        assert_eq!(format_from("same"), Some(None));
-        assert_eq!(format_from("SOG"), Some(Some("sog")));
-        assert_eq!(format_from("3"), Some(Some("spz")));
+        assert_eq!(format_from("same"), Some(Fmt::default()));
+        assert_eq!(format_from("SOG"), Some(Fmt { ext: Some("sog"), version: None }));
+        // Bare `spz` is gsbox's newest; the older container has to be asked for.
+        assert_eq!(format_from("spz"), Some(Fmt { ext: Some("spz"), version: None }));
+        assert_eq!(format_from(".spz3"), Some(Fmt { ext: Some("spz"), version: Some(3) }));
+        assert_eq!(format_from("glb").unwrap().ext, Some("glb"));
         assert_eq!(format_from("ksplat"), None);
+        // Every menu line names a format that parses, and only the first keeps.
+        for (k, (key, _, _)) in FORMAT_MENU.iter().enumerate() {
+            let f = format_from(key).unwrap_or_else(|| panic!("menu key `{key}`"));
+            assert_eq!(f.ext.is_none(), k == 0, "{key}");
+        }
+    }
+
+    #[test]
+    fn modes_parse_and_round_trip_through_the_saved_id() {
+        assert_eq!(mode_from("4"), Some(Mode::Convert));
+        assert_eq!(mode_from("1"), Some(Mode::Upright(0)));
+        for m in [Mode::Upright(0), Mode::Upright(1), Mode::Upright(2), Mode::Convert] {
+            assert_eq!(mode_from(m.id()), Some(m));
+        }
+    }
+
+    #[test]
+    fn conversions_are_named_without_the_rotation_mark() {
+        let spz3 = format_from("spz3").unwrap();
+        let sog = format_from("sog").unwrap();
+        let o = output_for(Path::new(r"D:\s\scan.ply"), None, spz3);
+        assert_eq!(o, PathBuf::from(r"D:\s\scan_v3.spz"));
+        assert!(!is_output(&o), "an unrotated file must not look rotated");
+        assert_eq!(output_for(Path::new(r"D:\s\scan.ply"), None, sog), PathBuf::from(r"D:\s\scan.sog"));
+        // Same container, nothing else to tell them apart.
+        assert_eq!(output_for(Path::new(r"D:\s\a.sog"), None, sog), PathBuf::from(r"D:\s\a_converted.sog"));
+        // A vground output keeps its mark through a conversion: it *is* rotated.
+        assert!(is_output(&output_for(Path::new(r"D:\s\a_zup_vground.ply"), None, sog)));
+    }
+
+    #[test]
+    fn a_conversion_never_lands_on_another_input() {
+        let files = [PathBuf::from(r"D:\s\scan.ply"), PathBuf::from(r"D:\s\scan.spz")];
+        let o = plan_outputs(&files, None, format_from("spz").unwrap());
+        assert_eq!(o[0], PathBuf::from(r"D:\s\scan_ply.spz"));
+        assert_eq!(o[1], PathBuf::from(r"D:\s\scan_converted.spz"));
+        let fmt = format_from("spz").unwrap();
+        let rows: Vec<Row> = files.iter().zip(o).map(|(f, out)| Row::convert(f.clone(), out, fmt)).collect();
+        assert!(rows[0].action == Action::Convert);
+        assert!(rows[1].action == Action::Skip, "spz → spz with no version change is not a conversion");
+        assert!(Row::convert(files[1].clone(), PathBuf::from("x_v3.spz"), format_from("spz3").unwrap()).action == Action::Convert);
+    }
+
+    #[test]
+    fn failures_are_explained_only_where_there_is_something_to_do() {
+        let (what, hint) = explain("[vground] input x\n[vground] error: gsbox p2z failed (exit code: 1): boom\n");
+        assert_eq!(what, "gsbox p2z failed (exit code: 1): boom");
+        assert!(hint.is_none());
+        let (_, hint) = explain("error: wrote the file but could not rename it into place: Access is denied. (os error 5)");
+        assert!(hint.unwrap().contains("open in a viewer"));
+        let (_, hint) = explain("[vground] error: a.ply: no per-splat rotation/scale fields — a plain point cloud or mesh");
+        assert!(hint.unwrap().contains("will not help"));
+        assert_eq!(explain("").0, "vground exited without saying why");
+        let gs = "[vground] error: gsbox p2g failed (exit code: 1): 2026/12/07 15:24:25 [Info] convert from ply to sog.
+2026/12/07 15:24:25 [Error] ply header not found
+";
+        let (what, hint) = explain(gs);
+        assert_eq!(what, "gsbox: ply header not found");
+        assert!(hint.unwrap().contains("incomplete or damaged"));
+    }
+
+    #[test]
+    fn a_cut_drop_is_completed_from_its_folder() {
+        let dir = std::env::temp_dir().join(format!("vground_drop_cut_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["capture_20261207-021516.ply", "capture_20261207-021516.partial.ply", "capture_2026.txt", "other.ply"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let hits = complete_cut_path(&dir.join("capture_202"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].ends_with("capture_20261207-021516.ply"));
+    }
+
+    #[test]
+    fn enter_after_a_batch_never_walks_past_a_failure() {
+        assert_eq!(after_batch_default(3, 1), None);
+        assert_ne!(after_batch_default(3, 0), Some(End::Retry));
     }
 
     #[test]

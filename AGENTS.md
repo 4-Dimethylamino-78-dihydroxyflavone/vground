@@ -76,6 +76,13 @@ Two shortcuts sit beside that tree, and neither is an estimate:
 - **`vground-drop`** — the interactive front-end for people. It applies the §4
   gate per file and labels each one `AUTO` / `REUSE` / `FIXED` / `SKIP`. It is
   not for pipelines: call `vground` directly there and apply the gate yourself.
+- **`--convert`** — format change only (`vground <file> --convert --to spz
+  --out-version 3`). Nothing is estimated and nothing is rotated, so none of
+  §4 applies and none of it may be claimed: a converted file is exactly as
+  upright as its input was. Its output is not named `_vground`. gsbox's
+  default spz is **v4**; pass `--out-version 3` when the consumer is not known
+  to read v4. vground validates the version because gsbox does not — `-ov 5`
+  silently writes v4.
 
 **vground is still less capable than the pose-based path on a survey.** It now
 has one of that estimator's four ideas — photographer-up, taken as a mode and

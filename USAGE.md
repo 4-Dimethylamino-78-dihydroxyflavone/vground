@@ -19,9 +19,10 @@ typing flags. After the one-time setup in §1 (build, and point it at gsbox):
 1. **Drag** one or more splats, or whole folders, onto `vground-drop.exe`.
    Or double-click it and drag them into the window. Folders are searched
    four levels deep.
-2. **Pick the viewer** you are about to open: `1` SuperSplat, `2` Y-up
-   (glTF / three.js), `3` Z-up (Blender / CloudCompare). Enter repeats your
-   last choice.
+2. **Pick what should happen:** `1` SuperSplat, `2` Y-up (glTF / three.js),
+   `3` Z-up (Blender / CloudCompare) put the files upright for that viewer;
+   `4` **Convert only** changes the format and rotates nothing. Enter repeats
+   your last choice.
 3. **Read the plan, press Enter.** Each file gets one line saying what will
    happen to it, and why:
 
@@ -41,19 +42,63 @@ typing flags. After the one-time setup in §1 (build, and point it at gsbox):
 | `AUTO` | vground's own estimate. Used only when it passes every check in AGENTS.md §4: camera poses matched the splat and decided up/down, the floor search found a floor, enough splats were usable. Levels a tilted scene, which a plain axis swap can't. One exception: when the only complaint is that the floor sits 20-30° from how the camera was held, it is still `AUTO`, with a yellow "worth a look" line — check that file after it is written. `--yes` skips those. |
 | `REUSE` | The estimate failed on this file, but another file in the batch was trained from the **same COLMAP poses**, both passed the points3D frame check against them, and that one's estimate passed. Same world frame, so its floor applies here. Typical for an under-trained run next to a finished one, or a SuperSplat crop next to its source. If you flip or skip the donor, the borrower follows. |
 | `FIXED` | An exact 90°/180° axis remap, e.g. "assuming Z-up". Used when the estimate failed and nothing could be reused. The rotation is exact; the *assumption* comes from how the camera was mostly held, else from Spirula's Z axis, which is the mean camera-up and not gravity. Offered only when the poses matched the splat and it isn't a drone survey. It leaves in whatever tilt the file already had. |
+| `CONV` | Format change only, no rotation: every row of a convert-only batch, or a row you set to `c` by hand. Named without `_vground`, because that mark means "already rotated". |
 | `SKIP` | Already facing the right way, or no safe fallback. Type its number to choose by hand. |
+| `ERROR` | vground could not read the file. Type its number to see why and to try reading it again (`p`) once the cause is fixed. |
 
 Type a file's **number** to override it: auto, auto flipped, "the file is
-Z-up / Y-up / Y-down", reuse a sibling, or skip. Nothing is written until you
-press Enter on the plan. Output lands beside each input as
+Z-up / Y-up / Y-down", reuse a sibling, `c` to convert it without rotating
+(when the estimate is not trusted and you only want a smaller file), or skip.
+Nothing is written until you press Enter on the plan. Output lands beside each input as
 `<name>_supersplat_vground.ply` (or `_yup_` / `_zup_`); originals are never
 touched.
 
-**Smaller files:** after the viewer it asks for an output format. Enter keeps
-the input's format; `2` writes **SOG** (PlayCanvas / SuperSplat compressed) and
-`3` writes **SPZ** (Niantic). Both are lossy and far smaller: the 1.30 GB car
-splat became a 61 MB `.sog`, written and rotated in one gsbox pass (251 s).
-Scripted: `--format sog|spz|spx|ply|same`.
+**One window for the whole sitting.** The window does not close after a batch.
+From the plan, and again once a batch is written, you can go somewhere else
+instead of starting over:
+
+| key | where | what it does |
+|---|---|---|
+| `r` | after writing | Retry only the files that failed. Each failure prints its reason and, where there is one, what to do first (close the file in the viewer, free disk space, …). |
+| `b` | plan, after writing, format menu | Same files, ask the viewer / format again. Files this sitting already wrote are not picked up as new inputs. |
+| `m` | everywhere | Start over with new files. |
+| `o` | after writing | Open the output folder. |
+| `q` | everywhere | Quit. |
+
+After a clean batch, Enter means "new files". After a batch with a failure,
+Enter does nothing: you have to pick a letter, so a failure cannot scroll past
+unread.
+
+**A dropped path that says "not found":** the Windows console cuts a
+drag-dropped path at 259 characters. vground-drop notices a path that long,
+looks in its folder for what starts with the surviving part, and completes it
+(asking which, if several do). If the cut fell inside a folder name it cannot,
+and says to paste the full path instead (Shift+right-click → Copy as path).
+
+**Formats:** after the first question it asks for an output format.
+
+| # | format | notes |
+|---|---|---|
+| `1` | keep | Each file stays in its own format. Upright batches only. |
+| `2` | SOG | PlayCanvas / SuperSplat compressed, lossy. gsbox writes SOG v2 only. |
+| `3` | SPZ v3 | Niantic, lossy. The gzip container; the version most viewers read. |
+| `4` | SPZ v4 | gsbox's newest SPZ container (its default), slightly smaller. Check your viewer reads it before relying on it. |
+| `5` | GLB | glTF with `KHR_gaussian_splatting`. About the size of the ply. |
+| `6` | PLY | Standard 3DGS ply. |
+| `7` | SPX | Reall3dViewer, lossy. |
+| `8` | splat | antimatter15 `.splat`, lossy, no view-dependent colour. |
+
+The compressed ones are far smaller: the 1.30 GB car splat became a 61 MB
+`.sog`, written and rotated in one gsbox pass (251 s). Scripted:
+`--format same|ply|sog|spz|spz3|spz2|spx|splat|glb` (bare `spz` is v4).
+
+**Convert only** (`4`, or `--convert --format <f>`): no estimate, no rotation,
+just `vground --convert` per file. Output is `<name>.<ext>` beside the input —
+`<name>_v3.spz` when a version was asked for, `<name>_converted.<ext>` when
+nothing else would tell it from the input. A convert-only batch also accepts
+`_vground` files (to turn an upright ply into an spz, say), which an upright
+batch skips. The plan warns before replacing an existing file; `--yes` never
+replaces one. Names are kept to 100 characters, as for SuperSplat.
 
 **SuperSplat's 100-character file-name limit:** for the SuperSplat target only,
 the output name is trimmed from the front to fit 100 characters, so the tail
@@ -78,6 +123,7 @@ leaves a half-written file under the real name.
 ```powershell
 vground-drop "D:\Splats" --target supersplat --dry-run
 vground-drop "D:\Splats" --target supersplat --yes
+vground-drop "D:\Splats" --convert --format spz3 --yes
 ```
 
 **Set `VGROUND_GSBOX` permanently** (§1.2) or drop `gsbox.exe` next to
@@ -509,6 +555,10 @@ convention and a folder of confidently wrong outputs.
 | `-o`, `--output <file>` | beside the input | Where to write. |
 | `--to <ext>` | same as input | Convert while uprighting. `ksplat` is not a valid target. |
 | `--flip` | off | Invert the chosen direction. The fix when output is upside down. |
+| `--convert` | off | Change the format only: no estimate, no rotation. Writes `<stem>.<ext>` (`<stem>_converted.<ext>` if the format is unchanged) and refuses to replace an existing file unless `-o` names it. Accepts a `_vground` file. Conflicts with `--assume-up`, `--up-hint`, `--flip`, `--cameras`. |
+| `--out-version <n>` | gsbox's newest | Container version: spz `2`, `3` or `4`; spx `1`, `2` or `3`; sog `2`. Anything else is refused — gsbox itself silently writes the newest when given a version it does not know. |
+| `--quality <1-9>` | 5 | gsbox compression quality for spz, sog and spx. |
+| `--sh <0-3>` | all | Highest SH degree to keep. |
 | `--assume-up <v>` | — | **Skip the estimate.** "This file's up *is* `z`" (or `-y`, or `x,y,z`). With an axis it's an exact 90°/180° remap: `--assume-up z --up-axis -y` takes a Spirula Z-up splat to SuperSplat. Reads no splats, no cameras. Conflicts with `--up-hint` and `--cameras`. |
 
 ### Occasionally useful
