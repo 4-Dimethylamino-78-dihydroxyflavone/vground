@@ -1,6 +1,6 @@
 [package]
 name = "vground"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Estimate gravity from a 3D model or splat and write it upright"
 

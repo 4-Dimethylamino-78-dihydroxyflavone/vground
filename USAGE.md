@@ -80,17 +80,19 @@ and says to paste the full path instead (Shift+right-click → Copy as path).
 | # | format | notes |
 |---|---|---|
 | `1` | keep | Each file stays in its own format. Upright batches only. |
-| `2` | SOG | PlayCanvas / SuperSplat compressed, lossy. gsbox writes SOG v2 only. |
+| `2` | SOG v2 | PlayCanvas / SuperSplat compressed, lossy. Asked for as v2 explicitly: gsbox v4.10 writes v3 by default. |
 | `3` | SPZ v3 | Niantic, lossy. The gzip container; the version most viewers read. |
 | `4` | SPZ v4 | gsbox's newest SPZ container (its default), slightly smaller. Check your viewer reads it before relying on it. |
 | `5` | GLB | glTF with `KHR_gaussian_splatting`. About the size of the ply. |
 | `6` | PLY | Standard 3DGS ply. |
 | `7` | SPX | Reall3dViewer, lossy. |
 | `8` | splat | antimatter15 `.splat`, lossy, no view-dependent colour. |
+| `9` | SOG v3 | The newer SOG. Needs gsbox v4.10+, and a viewer that reads v3. |
 
 The compressed ones are far smaller: the 1.30 GB car splat became a 61 MB
 `.sog`, written and rotated in one gsbox pass (251 s). Scripted:
-`--format same|ply|sog|spz|spz3|spz2|spx|splat|glb` (bare `spz` is v4).
+`--format same|ply|sog|sog3|spz|spz3|spz2|spx|splat|glb` (bare `spz` is v4,
+bare `sog` is v2).
 
 **Convert only** (`4`, or `--convert --format <f>`): no estimate, no rotation,
 just `vground --convert` per file. Output is `<name>.<ext>` beside the input —
@@ -126,9 +128,12 @@ vground-drop "D:\Splats" --target supersplat --yes
 vground-drop "D:\Splats" --convert --format spz3 --yes
 ```
 
-**Set `VGROUND_GSBOX` permanently** (§1.2) or drop `gsbox.exe` next to
-`vground.exe`. A double-clicked program does not see a variable you set only
-in one PowerShell window.
+**No gsbox? It builds one.** The first time vground-drop runs on a machine
+without gsbox, it builds gsbox from source and keeps it (§1.2). That takes a few
+minutes, once, and the window shows each step. If you already have a gsbox, set
+`VGROUND_GSBOX` permanently (§1.2) or drop `gsbox.exe` next to `vground.exe`. A
+double-clicked program does not see a variable you set only in one PowerShell
+window.
 
 The rest of this guide is the command-line tool underneath.
 
@@ -151,12 +156,35 @@ Takes a few seconds — there are no dependencies to download. The program lands
 
 ### 1.2 Get gsbox
 
-`vground` decides the rotation; **gsbox applies it**. Without gsbox, vground will
-not run at all — it locates gsbox before it even looks at your input, so even
-`--dry-run` fails with `gsbox not found`.
+`vground` decides the rotation; **gsbox applies it**. vground locates gsbox
+before it even looks at your input, so even `--dry-run` needs it.
 
-Download a release from <https://github.com/gotoeasy/gsbox> and unzip it
-anywhere. Then tell vground where it is — pick whichever suits you:
+**The easy way: do nothing.** gsbox publishes no ready-made binaries (its GitHub
+releases have no downloads), so when vground cannot find one it builds one, once:
+
+1. downloads the official Go 1.27.4 toolchain from go.dev (~80 MB);
+2. downloads gsbox's source at a pinned commit (`3d6eee3`, which reports
+   itself as v4.10.0);
+3. checks both downloads against SHA-256 hashes written into vground, and
+   stops if either differs;
+4. builds gsbox (Go checks gsbox's own dependencies against its `go.sum`);
+5. runs `--selftest` on the result, and keeps it only if that passes.
+
+It needs `curl` and `tar`, which ship with Windows 10 (1803+) and 11. It
+takes a few minutes and about 400 MB of temporary space, which is deleted
+afterwards. The result stays in `%LOCALAPPDATA%ground\gsboxd6eee3cc96c\`,
+with a `SOURCE.txt` saying where it came from (gsbox is GPL-3.0). To do it up
+front rather than on your first file:
+
+```powershell
+vground --ensure-gsbox
+```
+
+To forbid it (CI, an offline machine), pass `--no-fetch` or set
+`VGROUND_NO_FETCH=1`: vground then fails with `gsbox not found` instead.
+
+**If you already have a gsbox**, tell vground where it is — pick whichever
+suits you:
 
 ```powershell
 $env:VGROUND_GSBOX = "C:\path\to\gsbox\gsbox.exe"
@@ -169,6 +197,13 @@ To make that permanent, add the same line to your profile
 2. the `VGROUND_GSBOX` environment variable
 3. `gsbox.exe` sitting **next to** `vground.exe`
 4. `gsbox` on your `PATH`
+5. the copy vground built earlier, in `%LOCALAPPDATA%ground\gsbox\`
+6. otherwise vground builds one, as above
+
+The rotation facts in ADR-0001 were measured on gsbox v4.8.4; the built
+v4.10.0 passes the same `--selftest`. v4.10.0 also writes SPX v4 and SOG v3,
+which v4.8.4 cannot, and `--out-version` accepts those only when the gsbox in
+use can write them.
 
 ### 1.3 Confirm the pairing works
 
@@ -556,7 +591,9 @@ convention and a folder of confidently wrong outputs.
 | `--to <ext>` | same as input | Convert while uprighting. `ksplat` is not a valid target. |
 | `--flip` | off | Invert the chosen direction. The fix when output is upside down. |
 | `--convert` | off | Change the format only: no estimate, no rotation. Writes `<stem>.<ext>` (`<stem>_converted.<ext>` if the format is unchanged) and refuses to replace an existing file unless `-o` names it. Accepts a `_vground` file. Conflicts with `--assume-up`, `--up-hint`, `--flip`, `--cameras`. |
-| `--out-version <n>` | gsbox's newest | Container version: spz `2`, `3` or `4`; spx `1`, `2` or `3`; sog `2`. Anything else is refused — gsbox itself silently writes the newest when given a version it does not know. |
+| `--out-version <n>` | gsbox's newest | Container version: spz `2`, `3` or `4`; spx `1`–`3` (`4` with gsbox v4.10+); sog `2` (`3` with gsbox v4.10+). Anything else is refused — gsbox itself silently writes the newest when given a version it does not know. |
+| `--no-fetch` | off | If gsbox cannot be found, fail instead of building it (§1.2). Same as `VGROUND_NO_FETCH=1`. |
+| `--ensure-gsbox` | — | Find gsbox, building it if missing; print where it is and its version; exit. |
 | `--quality <1-9>` | 5 | gsbox compression quality for spz, sog and spx. |
 | `--sh <0-3>` | all | Highest SH degree to keep. |
 | `--assume-up <v>` | — | **Skip the estimate.** "This file's up *is* `z`" (or `-y`, or `x,y,z`). With an axis it's an exact 90°/180° remap: `--assume-up z --up-axis -y` takes a Spirula Z-up splat to SuperSplat. Reads no splats, no cameras. Conflicts with `--up-hint` and `--cameras`. |
@@ -612,7 +649,7 @@ convention and a folder of confidently wrong outputs.
 
 | symptom | cause and fix |
 |---|---|
-| `gsbox not found (tried: ...)` | vground delegates all writing to gsbox. Do §1.2, or pass `--gsbox`. Note gsbox is located *before* anything else, so this appears even for `--dry-run` and even with no input file. |
+| `gsbox not found (tried: ...)` | vground delegates all writing to gsbox, and the automatic build (§1.2) is off or failed. The message says which. Do §1.2, or pass `--gsbox`. Note gsbox is located *before* anything else, so this appears even for `--dry-run` and even with no input file. |
 | `--gsbox <path>: cannot run this binary` | The path you gave is wrong. vground refuses to quietly fall back to another gsbox when you named one explicitly. |
 | ``unknown option `--to=ply` (try --help)`` | Use a space: `--to ply`. The `=` form isn't supported. |
 | ``--output needs a value, but got the flag `--dry-run` `` | You left a value off. vground refuses to treat the next flag as your filename. |

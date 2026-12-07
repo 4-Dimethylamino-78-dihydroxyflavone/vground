@@ -120,6 +120,14 @@ else { Write-Warning "$f needs a human look" }
 Run `--selftest` after **any** gsbox upgrade. See §6 for what it does and does
 not prove.
 
+**When no gsbox is found, vground builds one** (gsbox ships no binaries): Go
+from go.dev and gsbox's source at a pinned commit, both SHA-256-pinned, then
+`go build`, then `--selftest`. That takes minutes and needs the network. In a
+pipeline, decide up front: run `vground --ensure-gsbox` once as a setup step,
+or set `VGROUND_NO_FETCH=1` so a missing gsbox is an immediate error rather
+than a surprise download. Moving the pin means rebuilding and re-running the
+self-test and the `--out-version` probes against the new gsbox.
+
 ---
 
 ## 4. Verify before you believe it

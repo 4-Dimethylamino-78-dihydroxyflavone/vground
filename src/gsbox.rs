@@ -71,7 +71,35 @@ pub fn run(gsbox: &str, args: &[String]) -> Result<String, String> {
     Ok(so)
 }
 
-/// Locate gsbox: explicit flag, then env, then beside our own exe, then PATH.
+/// gsbox's version as `(major, minor, patch)`, from `gsbox --version`.
+pub fn version(gsbox: &str) -> Option<(u32, u32, u32)> {
+    let out = Command::new(gsbox).arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let v = text.split_whitespace().skip_while(|w| *w != "gsbox").nth(1)?;
+    let mut n = v.trim_start_matches('v').split('.').map(|p| p.parse::<u32>().ok());
+    Some((n.next()??, n.next().flatten().unwrap_or(0), n.next().flatten().unwrap_or(0)))
+}
+
+/// Locate gsbox: explicit flag, then env, then beside our own exe, then PATH,
+/// then one vground built earlier — and failing all of those, build one
+/// (`fetch`), unless `fetch` is false or `VGROUND_NO_FETCH` is set.
+pub fn find_or_fetch(explicit: Option<&str>, fetch: bool) -> Result<String, String> {
+    match find(explicit) {
+        Ok(p) => Ok(p),
+        // An explicit --gsbox that does not run is the caller's mistake to
+        // fix, not a reason to download anything.
+        Err(e) if explicit.is_some() => Err(e),
+        Err(e) if !fetch || !crate::fetch::allowed() => {
+            Err(format!("{e} (Building it from source automatically is turned off by --no-fetch or VGROUND_NO_FETCH.)"))
+        }
+        Err(e) => crate::fetch::build()
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|f| format!("{e}\nTried to build gsbox from source instead, and that failed too: {f}")),
+    }
+}
+
+/// Locate gsbox: explicit flag, then env, then beside our own exe, then PATH,
+/// then a copy vground built earlier.
 pub fn find(explicit: Option<&str>) -> Result<String, String> {
     // An explicit --gsbox is an instruction, not a hint. Falling through to
     // PATH after a typo would silently run a *different* gsbox than asked for.
@@ -94,6 +122,9 @@ pub fn find(explicit: Option<&str>) -> Result<String, String> {
         }
     }
     candidates.push("gsbox".into());
+    if let Some(p) = crate::fetch::installed() {
+        candidates.push(p.to_string_lossy().into_owned());
+    }
 
     for c in candidates {
         if Command::new(&c).arg("--version").output().is_ok() {

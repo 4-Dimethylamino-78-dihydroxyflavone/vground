@@ -5,14 +5,16 @@
 
 mod cameras;
 mod estimate;
+mod fetch;
 mod gsbox;
 mod ply;
+mod sha256;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-vground 0.3.0 — put a 3D model or splat upright
+vground 0.4.0 — put a 3D model or splat upright
 
 USAGE
   vground <input> [options]
@@ -59,6 +61,9 @@ OPTIONS
       --emit-matrix     print the rotation as JSON on stdout
       --sample <n>      splats to sample for estimation (min 1000, default: 400000)
       --gsbox <path>    path to the gsbox binary
+      --no-fetch        if gsbox cannot be found, fail instead of building it
+                        (also: VGROUND_NO_FETCH=1)
+      --ensure-gsbox    find gsbox, or build it if missing, print where, exit
       --selftest        verify gsbox's rotation convention, then exit
   -h, --help            this
 
@@ -66,6 +71,11 @@ NOTES
   vground writes no model files itself — it estimates the rotation and hands it
   to gsbox, which rotates positions, splat quaternions and SH bands correctly.
   Run --selftest after upgrading gsbox.
+
+  gsbox publishes no binaries, so when none can be found vground builds one,
+  once, from gsbox's source at a pinned commit (with the Go toolchain from
+  go.dev; both downloads are checked against pinned SHA-256s) and keeps it in
+  %LOCALAPPDATA%\\vground\\gsbox. It is kept only if --selftest passes.
 ";
 
 /// Half-angle of the cone searched around a prior direction.
@@ -90,6 +100,8 @@ struct Args {
     up_hint: Option<[f64; 3]>,
     assume_up: Option<[f64; 3]>,
     no_cameras: bool,
+    no_fetch: bool,
+    ensure_gsbox: bool,
     flip: bool,
     convert: bool,
     out_version: Option<u32>,
@@ -124,6 +136,8 @@ fn parse() -> Result<Args, String> {
         gsbox: None,
         cameras: None,
         selftest: false,
+        no_fetch: false,
+        ensure_gsbox: false,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -188,6 +202,8 @@ fn parse() -> Result<Args, String> {
                 i += 1;
             }
             "--no-cameras" => a.no_cameras = true,
+            "--no-fetch" => a.no_fetch = true,
+            "--ensure-gsbox" => a.ensure_gsbox = true,
             "--flip" => a.flip = true,
             "--convert" => a.convert = true,
             "--out-version" => {
@@ -262,20 +278,29 @@ fn parse() -> Result<Args, String> {
 /// The gsbox flags for the container options, checked against the format.
 ///
 /// gsbox itself is forgiving in the wrong direction: `-ov 5` for spz silently
-/// writes the newest version instead (measured on v4.8.4), so a typo for "3"
-/// would produce a v4 file under a name that says otherwise.
-fn container_args(to: &str, a: &Args) -> Result<Vec<String>, String> {
+/// writes the newest version instead (measured on v4.8.4 and v4.10.0), so a
+/// typo for "3" would produce a v4 file under a name that says otherwise.
+///
+/// What each gsbox writes, measured with `gsbox info` on the output:
+///   v4.8.4   spz 2 3 4   spx 1 2 3     sog 2 (anything else is an error)
+///   v4.10.0  spz 2 3 4   spx 1 2 3 4   sog 2 3 (default sog is now 3)
+/// An unknown or older gsbox gets the v4.8.4 list.
+fn container_args(to: &str, a: &Args, gs_version: Option<(u32, u32, u32)>) -> Result<Vec<String>, String> {
     let mut v = Vec::new();
     if let Some(n) = a.out_version {
-        let ok: &[u32] = match to {
-            "spz" => &[2, 3, 4],
-            "spx" => &[1, 2, 3],
-            "sog" => &[2],
+        let new = gs_version.is_some_and(|g| g >= (4, 10, 0));
+        let ok: &[u32] = match (to, new) {
+            ("spz", _) => &[2, 3, 4],
+            ("spx", false) => &[1, 2, 3],
+            ("spx", true) => &[1, 2, 3, 4],
+            ("sog", false) => &[2],
+            ("sog", true) => &[2, 3],
             _ => return Err(format!("--out-version applies to spz, spx and sog, not .{to}")),
         };
         if !ok.contains(&n) {
             let list: Vec<String> = ok.iter().map(u32::to_string).collect();
-            return Err(format!("gsbox writes .{to} version {} only, not {n}", list.join(", ")));
+            let which = gs_version.map(|(x, y, z)| format!("gsbox v{x}.{y}.{z}")).unwrap_or_else(|| "this gsbox".into());
+            return Err(format!("{which} writes .{to} version {} only, not {n}", list.join(", ")));
         }
         v.extend(["-ov".to_string(), n.to_string()]);
     }
@@ -366,8 +391,13 @@ struct Prior {
 
 fn run() -> Result<(), String> {
     let a = parse()?;
-    let gs = gsbox::find(a.gsbox.as_deref())?;
+    let gs = gsbox::find_or_fetch(a.gsbox.as_deref(), !a.no_fetch)?;
 
+    if a.ensure_gsbox {
+        let v = gsbox::version(&gs).map(|(x, y, z)| format!("v{x}.{y}.{z}")).unwrap_or_else(|| "version unknown".into());
+        eprintln!("[vground] gsbox   {gs}  ({v})");
+        return Ok(());
+    }
     if a.selftest {
         eprintln!("[vground] gsbox   {gs}");
         eprintln!("[vground] ok      {}", gsbox::selftest(&gs)?);
@@ -414,7 +444,7 @@ fn run() -> Result<(), String> {
         }
     }
     let sub = gsbox::subcommand(&from, &to)?;
-    let extra = container_args(&to, &a)?;
+    let extra = container_args(&to, &a, gsbox::version(&gs))?;
     let output = a.output.clone().unwrap_or_else(|| {
         if !a.convert {
             input.with_file_name(format!("{stem}{SUFFIX}.{to}"))

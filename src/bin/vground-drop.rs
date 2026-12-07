@@ -129,6 +129,12 @@ struct Fmt {
 }
 
 impl Fmt {
+    /// The version worth putting in a file name: not SOG v2, which is what
+    /// `sog` means here, so `scan.sog` rather than `scan_v2.sog`.
+    fn name_version(self) -> Option<u32> {
+        self.version.filter(|&v| !(self.ext == Some("sog") && v == 2))
+    }
+
     fn words(self) -> String {
         match (self.ext, self.version) {
             (None, _) => "each file's own format".into(),
@@ -241,7 +247,10 @@ fn format_from(s: &str) -> Option<Fmt> {
     match s.trim().trim_start_matches('.').to_lowercase().as_str() {
         "same" | "keep" => Some(Fmt::default()),
         "ply" => f("ply", None),
-        "sog" => f("sog", None),
+        // Plain `sog` is v2 on purpose: gsbox v4.10 made v3 its default, and
+        // v2 is what every SOG reader so far understands.
+        "sog" | "sog2" | "sogv2" => f("sog", Some(2)),
+        "sog3" | "sogv3" => f("sog", Some(3)),
         "spz" | "spz4" | "spzv4" => f("spz", None),
         "spz3" | "spzv3" => f("spz", Some(3)),
         "spz2" | "spzv2" => f("spz", Some(2)),
@@ -253,15 +262,16 @@ fn format_from(s: &str) -> Option<Fmt> {
 }
 
 /// The format menu, in the order it is numbered.
-const FORMAT_MENU: [(&str, &str, &str); 8] = [
+const FORMAT_MENU: [(&str, &str, &str); 9] = [
     ("same", "keep", "each file stays in its own format (a .ply stays .ply: biggest, least loss)"),
-    ("sog", "SOG", "PlayCanvas / SuperSplat compressed, roughly 15-20x smaller, lossy"),
+    ("sog", "SOG v2", "PlayCanvas / SuperSplat compressed, roughly 15-20x smaller, lossy"),
     ("spz3", "SPZ v3", "Niantic compressed, roughly 10x smaller, lossy; the version most viewers read"),
     ("spz", "SPZ v4", "the newest SPZ container, slightly smaller; older viewers may not read it yet"),
     ("glb", "GLB", "glTF with KHR_gaussian_splatting; about the size of the ply"),
     ("ply", "PLY", "standard 3DGS ply"),
     ("spx", "SPX", "Reall3dViewer compressed, lossy"),
     ("splat", "splat", "antimatter15 .splat: no view-dependent colour, lossy"),
+    ("sog3", "SOG v3", "the newer SOG; needs gsbox 4.10+, and a viewer that reads v3"),
 ];
 
 fn target_from(s: &str) -> Option<usize> {
@@ -296,6 +306,7 @@ fn run(ui: &Ui) -> Result<i32, String> {
         return Err("--convert needs --format (ply, sog, spz, spz3, spx, splat, glb)".into());
     }
     let vground = find_vground()?;
+    ensure_gsbox(ui, &vground, scripted)?;
     println!("{}", ui.bold("vground-drop — upright or convert splats for your viewer"));
 
     let mut pending = std::mem::take(&mut o.inputs);
@@ -371,6 +382,53 @@ fn run(ui: &Ui) -> Result<i32, String> {
         return Ok(1);
     }
     Ok(0)
+}
+
+/// Make sure gsbox exists before anything is probed. On a machine without
+/// it, vground builds one from source, which takes minutes: doing it here,
+/// with vground's progress on screen, beats a first probe that looks hung.
+fn ensure_gsbox(ui: &Ui, vground: &Path, scripted: bool) -> Result<(), String> {
+    loop {
+        let out = Command::new(vground)
+            .arg("--ensure-gsbox")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                // Pass progress through line by line, but keep it, so the
+                // reason for a failure can be shown once more at the end.
+                let mut err = String::new();
+                if let Some(pipe) = child.stderr.take() {
+                    for line in io::BufReader::new(pipe).lines().map_while(Result::ok) {
+                        // The found-it line is noise when nothing was built.
+                        if !(line.starts_with("[vground] gsbox ") && line.contains(".exe  (")) || err.contains("building") {
+                            println!("{}", ui.dim(&line));
+                        }
+                        err.push_str(&line);
+                        err.push('\n');
+                    }
+                }
+                child.wait().map(|st| (st, err))
+            });
+        let (status, err) = out.map_err(|e| format!("could not run vground: {e}"))?;
+        if status.success() {
+            return Ok(());
+        }
+        let (what, _) = explain(&err);
+        if scripted {
+            return Err(format!("gsbox is not available: {what}"));
+        }
+        println!("\n{}", ui.red(&format!("gsbox is not available: {what}")));
+        println!(
+            "{}",
+            ui.yellow("vground needs gsbox to read and write splats. Fix the cause above (often the internet connection),\nor put gsbox.exe beside vground.exe.")
+        );
+        match ask(&format!("{} try again   {} quit  > ", ui.bold("[r]"), ui.bold("[Enter]"))) {
+            Some(a) if a.trim().eq_ignore_ascii_case("r") => continue,
+            _ => return Err("gsbox is not available".into()),
+        }
+    }
 }
 
 /// What a bare Enter does once a batch has been written.
@@ -1091,7 +1149,7 @@ fn named(input: &Path, t: Option<&Target>, fmt: Fmt, extra: &str) -> PathBuf {
     let (suffix, max) = match t {
         Some(t) => (format!("{extra}_{}{MARK}.{ext}", t.id), t.max_name),
         None => {
-            let ver = fmt.version.map(|v| format!("_v{v}")).unwrap_or_default();
+            let ver = fmt.name_version().map(|v| format!("_v{v}")).unwrap_or_default();
             let tag = if ext == from && ver.is_empty() && extra.is_empty() { "_converted" } else { "" };
             (format!("{extra}{ver}{tag}.{ext}"), TARGETS[0].max_name)
         }
@@ -1747,7 +1805,7 @@ fn ask_format(ui: &Ui, mode: Mode) -> Pick<Fmt> {
     loop {
         let prompt = format!(
             "  [{}]   {} back   {} quit  > ",
-            if keep { "Enter = keep" } else { "2-8" },
+            if keep { "Enter = keep" } else { "2-9" },
             ui.bold("[b]"),
             ui.bold("[q]")
         );
@@ -1767,7 +1825,7 @@ fn ask_format(ui: &Ui, mode: Mode) -> Pick<Fmt> {
         };
         match picked {
             Some(f) if keep || f.ext.is_some() => return Pick::Got(f),
-            _ => println!("  {}", ui.yellow(if keep { "a number from 1 to 8" } else { "a number from 2 to 8" })),
+            _ => println!("  {}", ui.yellow(if keep { "a number from 1 to 9" } else { "a number from 2 to 9" })),
         }
     }
 }
@@ -2237,7 +2295,8 @@ mod tests {
     #[test]
     fn formats_parse() {
         assert_eq!(format_from("same"), Some(Fmt::default()));
-        assert_eq!(format_from("SOG"), Some(Fmt { ext: Some("sog"), version: None }));
+        assert_eq!(format_from("SOG"), Some(Fmt { ext: Some("sog"), version: Some(2) }));
+        assert_eq!(format_from("sog3"), Some(Fmt { ext: Some("sog"), version: Some(3) }));
         // Bare `spz` is gsbox's newest; the older container has to be asked for.
         assert_eq!(format_from("spz"), Some(Fmt { ext: Some("spz"), version: None }));
         assert_eq!(format_from(".spz3"), Some(Fmt { ext: Some("spz"), version: Some(3) }));
