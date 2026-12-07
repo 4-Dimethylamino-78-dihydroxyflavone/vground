@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-vground 0.2.0 — put a 3D model or splat upright
+vground 0.3.0 — put a 3D model or splat upright
 
 USAGE
   vground <input> [options]
