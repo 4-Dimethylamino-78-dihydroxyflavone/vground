@@ -1,0 +1,6 @@
+# The C runtime goes into the executable: VCRUNTIME140.dll is not part of
+# Windows, so without this a copy of the exe alone does not start on a machine
+# that never had the Visual C++ redistributable. A RUSTFLAGS environment
+# variable replaces this setting; leave it unset when building.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

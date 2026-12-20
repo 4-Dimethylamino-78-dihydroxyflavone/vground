@@ -19,8 +19,11 @@ each file (estimate, reuse a sibling's floor, or a plain axis swap) and why,
 before writing anything. The window stays open between batches (retry what
 failed, redo the same files for another viewer or format, drop the next lot),
 and "Convert only" changes the format (SOG, SPZ v3/v4, GLB, …) without
-rotating. No gsbox installed? It builds one from gsbox's official source the
-first time (a few minutes, once). [USAGE.md §0](USAGE.md#0-just-want-it-upright-in-supersplat-drag-and-drop).
+rotating. Either executable can be copied alone to another machine. No gsbox
+installed? It builds one from gsbox's official source the
+first time (a few minutes, once) and keeps it for that machine. For one with no
+network, run `vground --fetch` (or `vground-drop --fetch`) first: it puts gsbox
+beside the program, and that folder is then complete. [USAGE.md §0](USAGE.md#0-just-want-it-upright-in-supersplat-drag-and-drop).
 
 ```
 vground splat.ply --assume-up z --up-axis -y   # no estimate: "it's Z-up", make it SuperSplat
@@ -345,7 +348,7 @@ the program you are about to open, not the one that sounds conventional.
 | `--up-axis` | `y` | `y` glTF/three.js/dvlt; `-y` SuperSplat and most 3DGS ply viewers; `z` CloudCompare/QGIS/Blender; `x`, `-x`, `-z` accepted |
 | `-o`, `--output` | beside the input | output path; **its extension picks the format** |
 | `--to` | extension of `-o` if it names a format, else same as input | `ply`\|`splat`\|`spx`\|`spz`\|`sog`\|`glb`; overrides `-o`'s extension |
-| `--dry-run` | off | estimate and report, write nothing |
+| `--dry-run` | off | estimate and report, write nothing, build no gsbox |
 | `--flip` | off | invert the chosen up direction |
 | `--emit-matrix` | off | print the rotation as JSON on stdout |
 | `--sample` | 400000 | splats sampled for estimation |

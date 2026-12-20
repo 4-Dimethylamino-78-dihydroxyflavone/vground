@@ -1,8 +1,9 @@
 //! vground-drop — drag splats onto it, pick a viewer, get upright copies.
 //!
 //! A front-end for people, not pipelines. It never writes a model itself: every
-//! estimate and every write is a `vground.exe` run (found beside this exe), and
-//! every decision here is read from that run's `--emit-matrix` JSON on stdout.
+//! estimate and every write is a `vground` run (the exe beside this one or,
+//! where this one was copied alone, this one again: it carries the same code),
+//! and every decision here is read from that run's `--emit-matrix` JSON on stdout.
 //! So the guards that matter — never overwrite the input, never rotate an
 //! output twice, the gsbox convention — live in exactly one place.
 //!
@@ -30,7 +31,7 @@
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
@@ -58,7 +59,12 @@ OPTIONS
                      --target or --convert). AUTO and REUSE rows are written;
                      a FIXED axis the tool guessed is skipped, never written
                      unseen, and a conversion never replaces an existing file.
-      --dry-run      show the plan, write nothing
+      --dry-run      show the plan, write nothing (and build no gsbox)
+      --fetch        find gsbox, or build it if missing, and copy it beside this
+                     program (where that folder can be written to), then exit:
+                     the folder can then be copied to a machine with no network
+      --no-fetch     if gsbox cannot be found, fail instead of building it
+                     (also: V_NO_FETCH=1)
   -h, --help         this
 
 Upright copies are written as <name>_<target>_vground.<ext> beside each input.
@@ -91,7 +97,7 @@ const TARGETS: [Target; 3] = [
 ];
 
 const EXTS: [&str; 7] = ["ply", "splat", "spx", "spz", "sog", "ksplat", "glb"];
-/// Every vground output name ends with this; mirrors `MARK` in main.rs.
+/// Every vground output name ends with this; mirrors `MARK` in lib.rs.
 const MARK: &str = "_vground";
 /// Below this, rewriting the file costs 8-bit requantisation and buys nothing.
 const NOTHING_TO_DO_DEG: f64 = 1.0;
@@ -160,7 +166,15 @@ enum Pick<T> {
     Go(Flow),
 }
 
-fn main() {
+/// The first argument that makes this exe behave as vground. Private: it is
+/// how the program calls itself, not an option for people.
+const AS_VGROUND: &str = "--as-vground";
+
+fn main() -> ExitCode {
+    let mut argv = std::env::args().skip(1);
+    if argv.next().as_deref() == Some(AS_VGROUND) {
+        return vground::cli(argv.collect(), "vground-drop --fetch");
+    }
     let ui = Ui::init();
     // A double-clicked exe that panics takes its window, and the reason, with
     // it. Catch it so the pause below still happens.
@@ -196,10 +210,11 @@ struct Opts {
     format: Option<Fmt>,
     yes: bool,
     dry_run: bool,
+    fetch: bool,
 }
 
 fn parse_args() -> Result<Opts, String> {
-    let mut o = Opts { inputs: vec![], mode: None, format: None, yes: false, dry_run: false };
+    let mut o = Opts { inputs: vec![], mode: None, format: None, yes: false, dry_run: false, fetch: false };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < argv.len() {
@@ -233,6 +248,9 @@ fn parse_args() -> Result<Opts, String> {
             }
             "--yes" => o.yes = true,
             "--dry-run" => o.dry_run = true,
+            "--fetch" => o.fetch = true,
+            // For this program's own vground runs, which inherit it.
+            "--no-fetch" => std::env::set_var("V_NO_FETCH", "1"),
             s if s.starts_with("--") => return Err(format!("unknown option `{s}` (try --help)")),
             s => o.inputs.push(PathBuf::from(s)),
         }
@@ -305,8 +323,13 @@ fn run(ui: &Ui) -> Result<i32, String> {
     if o.mode == Some(Mode::Convert) && scripted && o.format.is_none_or(|f| f.ext.is_none()) {
         return Err("--convert needs --format (ply, sog, spz, spz3, spx, splat, glb)".into());
     }
-    let vground = find_vground()?;
-    ensure_gsbox(ui, &vground, scripted)?;
+    let vground = find_vground(o.fetch)?;
+    let get = if o.fetch { "--fetch" } else { "--ensure-gsbox" };
+    ensure_gsbox(ui, &vground, get, scripted || o.fetch, o.dry_run && !o.fetch)?;
+    if o.fetch {
+        println!("gsbox is in place: nothing more is needed");
+        return Ok(0);
+    }
     println!("{}", ui.bold("vground-drop — upright or convert splats for your viewer"));
 
     let mut pending = std::mem::take(&mut o.inputs);
@@ -387,10 +410,14 @@ fn run(ui: &Ui) -> Result<i32, String> {
 /// Make sure gsbox exists before anything is probed. On a machine without
 /// it, vground builds one from source, which takes minutes: doing it here,
 /// with vground's progress on screen, beats a first probe that looks hung.
-fn ensure_gsbox(ui: &Ui, vground: &Path, scripted: bool) -> Result<(), String> {
+/// A dry run builds nothing; vground then says what a real one would. `get`
+/// is vground's option for it: `--ensure-gsbox`, or `--fetch` to keep a copy.
+fn ensure_gsbox(ui: &Ui, vground: &Vground, get: &str, scripted: bool, dry_run: bool) -> Result<(), String> {
     loop {
-        let out = Command::new(vground)
-            .arg("--ensure-gsbox")
+        let out = vground
+            .command()
+            .arg(get)
+            .args(dry_run.then_some("--dry-run"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -422,7 +449,7 @@ fn ensure_gsbox(ui: &Ui, vground: &Path, scripted: bool) -> Result<(), String> {
         println!("\n{}", ui.red(&format!("gsbox is not available: {what}")));
         println!(
             "{}",
-            ui.yellow("vground needs gsbox to read and write splats. Fix the cause above (often the internet connection),\nor put gsbox.exe beside vground.exe.")
+            ui.yellow("vground needs gsbox to read and write splats. Fix the cause above (often the internet connection),\nor put gsbox.exe beside this program.")
         );
         match ask(&format!("{} try again   {} quit  > ", ui.bold("[r]"), ui.bold("[Enter]"))) {
             Some(a) if a.trim().eq_ignore_ascii_case("r") => continue,
@@ -458,7 +485,7 @@ enum End {
 /// prompt. Returns where to go next and how many writes are still failed.
 fn run_job(
     ui: &Ui,
-    vground: &Path,
+    vground: &Vground,
     o: &Opts,
     files: &[PathBuf],
     mode: Mode,
@@ -664,7 +691,7 @@ fn explain(err: &str) -> (String, Option<String>) {
     } else if has(&["os error 112", "not enough space", "no space left"]) {
         Some("The disk is full. Free some space (compressed formats need far less), then retry.")
     } else if has(&["gsbox not found", "could not run"]) {
-        Some("gsbox.exe must sit beside vground.exe, or VGROUND_GSBOX must point at it. Fix that, then retry.")
+        Some("gsbox.exe must sit beside this program, or VGROUND_GSBOX must point at it. Fix that, then retry.")
     } else if has(&["no per-splat rotation/scale", "point cloud or mesh"]) {
         Some("This file is a point cloud or mesh, not a Gaussian splat. Retrying will not help.")
     } else if has(&["truncated", "ends before", "unexpected eof", "header not found"]) {
@@ -768,7 +795,7 @@ struct Probe {
     /// Camera-up mode, when poses were read and matched the splat.
     mode: Option<([f64; 3], f64)>,
     /// Camera centres sit outside the scene's height range: a survey, where
-    /// camera orientation says nothing about gravity (main.rs `aerial`).
+    /// camera orientation says nothing about gravity (lib.rs `aerial`).
     aerial: bool,
     /// The frame check had COLMAP points3D to test against — the strong
     /// version. A bare transforms.json only gets a loose bounding-box test.
@@ -1210,24 +1237,37 @@ fn plan_outputs(files: &[PathBuf], t: Option<&Target>, fmt: Fmt) -> Vec<PathBuf>
     outs
 }
 
-// ─── talking to vground.exe ──────────────────────────────────────────────────
+// ─── talking to vground ──────────────────────────────────────────────────────
 
-fn find_vground() -> Result<PathBuf, String> {
-    let me = std::env::current_exe().map_err(|e| format!("cannot locate myself: {e}"))?;
-    let dir = me.parent().ok_or("cannot locate my folder")?;
-    let p = dir.join(format!("vground{}", std::env::consts::EXE_SUFFIX));
-    if p.is_file() {
-        Ok(p)
-    } else {
-        Err(format!("vground{} must sit beside vground-drop, in {}", std::env::consts::EXE_SUFFIX, dir.display()))
+/// The vground this window runs.
+struct Vground {
+    exe: PathBuf,
+    /// No vground sits beside this exe, so `exe` is this one.
+    own: bool,
+}
+
+impl Vground {
+    fn command(&self) -> Command {
+        let mut c = Command::new(&self.exe);
+        c.args(self.own.then_some(AS_VGROUND));
+        c
     }
 }
 
-fn probe(vground: &Path, f: &Path, output: &Path, axis: &str) -> (Probe, f64) {
+/// `own` asks for the code this exe carries, whatever sits beside it: an older
+/// vground there does not know `--fetch`.
+fn find_vground(own: bool) -> Result<Vground, String> {
+    let me = std::env::current_exe().map_err(|e| format!("cannot locate myself: {e}"))?;
+    let beside = me.with_file_name(format!("vground{}", std::env::consts::EXE_SUFFIX));
+    Ok(if !own && beside != me && beside.is_file() { Vground { exe: beside, own: false } } else { Vground { exe: me, own: true } })
+}
+
+fn probe(vground: &Vground, f: &Path, output: &Path, axis: &str) -> (Probe, f64) {
     let t0 = Instant::now();
     // The same -o the write will use, so the dry run checks the conversion
     // that will actually happen (a .ksplat input is written as .ply).
-    let out = Command::new(vground)
+    let out = vground
+        .command()
         .arg(f)
         .arg("-o")
         .arg(output)
@@ -1283,7 +1323,7 @@ fn probe(vground: &Path, f: &Path, output: &Path, axis: &str) -> (Probe, f64) {
         frame_ok,
         mode,
         aerial: cams.and_then(|c| c.get("aerial")).and_then(|b| b.bool()).unwrap_or(false),
-        // main.rs reports near = 0 exactly when there were no points3D.
+        // lib.rs reports near = 0 exactly when there were no points3D.
         points_backed: num(cams.and_then(|c| c.get("near"))) > 0.0,
         horiz_frac: j.get("horiz_frac").and_then(|x| x.num()).unwrap_or(0.5),
         flat_warn: err.contains("flat enough to carry a normal"),
@@ -1299,7 +1339,7 @@ fn probe(vground: &Path, f: &Path, output: &Path, axis: &str) -> (Probe, f64) {
     (p, secs)
 }
 
-fn write_one(ui: &Ui, vground: &Path, r: &Row, mode: Mode, fmt: Fmt, label: &str) -> Result<f64, String> {
+fn write_one(ui: &Ui, vground: &Vground, r: &Row, mode: Mode, fmt: Fmt, label: &str) -> Result<f64, String> {
     // Write beside the target under a temporary name and rename on success: a
     // failed or interrupted gsbox run must not leave a truncated file under
     // the real name, nor destroy a good output from an earlier run.
@@ -1312,7 +1352,7 @@ fn write_one(ui: &Ui, vground: &Path, r: &Row, mode: Mode, fmt: Fmt, label: &str
     if !r.input.is_file() {
         return Err(format!("error: the input is no longer there: {}", r.input.display()));
     }
-    let mut cmd = Command::new(vground);
+    let mut cmd = vground.command();
     cmd.arg(&r.input).arg("-o").arg(&partial);
     if let (Some(_), Some(v)) = (fmt.ext, fmt.version) {
         cmd.arg("--out-version").arg(v.to_string());
@@ -1478,7 +1518,7 @@ fn print_plan(ui: &Ui, rows: &[Row], mode: Mode, fmt: Fmt) {
     }
 }
 
-fn edit_row(ui: &Ui, vground: &Path, r: &mut Row, mode: Mode, fmt: Fmt) {
+fn edit_row(ui: &Ui, vground: &Vground, r: &mut Row, mode: Mode, fmt: Fmt) {
     println!("\n  {}", ui.bold(short_name(&r.input, 70).trim_end()));
     let t = mode.target();
     let failed = r.probe.error.is_some();

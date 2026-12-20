@@ -13,7 +13,8 @@ Everything below is copy-pasteable into PowerShell.
 
 ## 0. Just want it upright in SuperSplat? Drag and drop
 
-`vground-drop.exe` is built beside `vground.exe` and does the whole job without
+`vground-drop.exe` is built beside `vground.exe`, also works copied alone to
+another machine (it carries the same code), and does the whole job without
 typing flags. After the one-time setup in §1 (build, and point it at gsbox):
 
 1. **Drag** one or more splats, or whole folders, onto `vground-drop.exe`.
@@ -130,8 +131,10 @@ vground-drop "D:\Splats" --convert --format spz3 --yes
 
 **No gsbox? It builds one.** The first time vground-drop runs on a machine
 without gsbox, it builds gsbox from source and keeps it (§1.2). That takes a few
-minutes, once, and the window shows each step. If you already have a gsbox, set
-`VGROUND_GSBOX` permanently (§1.2) or drop `gsbox.exe` next to `vground.exe`. A
+minutes, once, and the window shows each step (`--dry-run` never builds it).
+`vground-drop --fetch` does only that, and also copies gsbox next to
+`vground-drop.exe`: that folder then works on a machine with no network. If you already have a gsbox, set
+`VGROUND_GSBOX` permanently (§1.2) or drop `gsbox.exe` next to `vground-drop.exe`. A
 double-clicked program does not see a variable you set only in one PowerShell
 window.
 
@@ -157,7 +160,8 @@ Takes a few seconds — there are no dependencies to download. The program lands
 ### 1.2 Get gsbox
 
 `vground` decides the rotation; **gsbox applies it**. vground locates gsbox
-before it even looks at your input, so even `--dry-run` needs it.
+before it even looks at your input. A `--dry-run` never builds it: without one
+it still estimates a `.ply`, and stops at any other format.
 
 **The easy way: do nothing.** gsbox publishes no ready-made binaries (its GitHub
 releases have no downloads), so when vground cannot find one it builds one, once:
@@ -172,7 +176,7 @@ releases have no downloads), so when vground cannot find one it builds one, once
 
 It needs `curl` and `tar`, which ship with Windows 10 (1803+) and 11. It
 takes a few minutes and about 400 MB of temporary space, which is deleted
-afterwards. The result stays in `%LOCALAPPDATA%ground\gsboxd6eee3cc96c\`,
+afterwards. The result stays in `%USERPROFILE%\.cache\v-tools\gsbox\3d6eee3cc96c\`,
 with a `SOURCE.txt` saying where it came from (gsbox is GPL-3.0). To do it up
 front rather than on your first file:
 
@@ -180,8 +184,21 @@ front rather than on your first file:
 vground --ensure-gsbox
 ```
 
+**For a machine with no network**, run this where there is one, then copy the
+whole folder:
+
+```powershell
+vground --fetch
+```
+
+It does the same and also puts a copy of that gsbox beside `vground.exe`, even
+if this machine already has one elsewhere. A first run does not do that: it
+keeps gsbox for this machine only. If the folder cannot be written to, vground
+says so and leaves gsbox where it is.
+
 To forbid it (CI, an offline machine), pass `--no-fetch` or set
-`VGROUND_NO_FETCH=1`: vground then fails with `gsbox not found` instead.
+`V_NO_FETCH=1` (all the v-tools) or `VGROUND_NO_FETCH=1` (this one): vground then fails with `gsbox not found` instead. A `--dry-run`
+still estimates a `.ply`.
 
 **If you already have a gsbox**, tell vground where it is — pick whichever
 suits you:
@@ -197,7 +214,8 @@ To make that permanent, add the same line to your profile
 2. the `VGROUND_GSBOX` environment variable
 3. `gsbox.exe` sitting **next to** `vground.exe`
 4. `gsbox` on your `PATH`
-5. the copy vground built earlier, in `%LOCALAPPDATA%ground\gsbox\`
+5. the copy vground built earlier, in `%USERPROFILE%\.cache\v-tools\gsbox\`, or
+   where 0.4.0 kept it, in `%LOCALAPPDATA%\vground\gsbox\`
 6. otherwise vground builds one, as above
 
 The rotation facts in ADR-0001 were measured on gsbox v4.8.4; the built
@@ -592,8 +610,9 @@ convention and a folder of confidently wrong outputs.
 | `--flip` | off | Invert the chosen direction. The fix when output is upside down. |
 | `--convert` | off | Change the format only: no estimate, no rotation. Writes `<stem>.<ext>` (`<stem>_converted.<ext>` if the format is unchanged) and refuses to replace an existing file unless `-o` names it. Accepts a `_vground` file. Conflicts with `--assume-up`, `--up-hint`, `--flip`, `--cameras`. |
 | `--out-version <n>` | gsbox's newest | Container version: spz `2`, `3` or `4`; spx `1`–`3` (`4` with gsbox v4.10+); sog `2` (`3` with gsbox v4.10+). Anything else is refused — gsbox itself silently writes the newest when given a version it does not know. |
-| `--no-fetch` | off | If gsbox cannot be found, fail instead of building it (§1.2). Same as `VGROUND_NO_FETCH=1`. |
+| `--no-fetch` | off | If gsbox cannot be found, fail instead of building it (§1.2). Same as `V_NO_FETCH=1` or `VGROUND_NO_FETCH=1`. |
 | `--ensure-gsbox` | — | Find gsbox, building it if missing; print where it is and its version; exit. |
+| `--fetch` | off | The same, and copy that gsbox beside the program, so that the folder can be copied to a machine with no network (§1.2). |
 | `--quality <1-9>` | 5 | gsbox compression quality for spz, sog and spx. |
 | `--sh <0-3>` | all | Highest SH degree to keep. |
 | `--assume-up <v>` | — | **Skip the estimate.** "This file's up *is* `z`" (or `-y`, or `x,y,z`). With an axis it's an exact 90°/180° remap: `--assume-up z --up-axis -y` takes a Spirula Z-up splat to SuperSplat. Reads no splats, no cameras. Conflicts with `--up-hint` and `--cameras`. |
@@ -632,7 +651,7 @@ convention and a folder of confidently wrong outputs.
   OpenGL (camera +y is the image top). A `transforms.json` written in OpenCV
   convention comes out upside down; the cue vote on the `sign` line will
   disagree with it, and `--flip` fixes it.
-- **`--dry-run` is not free.** gsbox must still be findable, and a non-ply input
+- **`--dry-run` is not free.** It builds no gsbox, and a non-ply input
   is still decoded to a temporary ply before the estimate. It is cheap for ply
   inputs and merely *cheaper* for everything else.
 - **A `.ksplat` input needs an explicit `--to`.** vground reads ksplat but the
@@ -649,7 +668,7 @@ convention and a folder of confidently wrong outputs.
 
 | symptom | cause and fix |
 |---|---|
-| `gsbox not found (tried: ...)` | vground delegates all writing to gsbox, and the automatic build (§1.2) is off or failed. The message says which. Do §1.2, or pass `--gsbox`. Note gsbox is located *before* anything else, so this appears even for `--dry-run` and even with no input file. |
+| `gsbox not found (tried: ...)` | vground delegates all writing to gsbox, and the automatic build (§1.2) is off or failed. The message says which. Do §1.2, or pass `--gsbox`. Note gsbox is located *before* anything else, so this appears even with no input file. |
 | `--gsbox <path>: cannot run this binary` | The path you gave is wrong. vground refuses to quietly fall back to another gsbox when you named one explicitly. |
 | ``unknown option `--to=ply` (try --help)`` | Use a space: `--to ply`. The `=` form isn't supported. |
 | ``--output needs a value, but got the flag `--dry-run` `` | You left a value off. vground refuses to treat the next flag as your filename. |

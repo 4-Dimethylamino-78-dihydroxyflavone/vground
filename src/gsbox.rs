@@ -75,14 +75,17 @@ pub fn run(gsbox: &str, args: &[String]) -> Result<String, String> {
 pub fn version(gsbox: &str) -> Option<(u32, u32, u32)> {
     let out = Command::new(gsbox).arg("--version").output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let v = text.split_whitespace().skip_while(|w| *w != "gsbox").nth(1)?;
+    parse_version(text.split_whitespace().skip_while(|w| *w != "gsbox").nth(1)?)
+}
+
+pub fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
     let mut n = v.trim_start_matches('v').split('.').map(|p| p.parse::<u32>().ok());
     Some((n.next()??, n.next().flatten().unwrap_or(0), n.next().flatten().unwrap_or(0)))
 }
 
 /// Locate gsbox: explicit flag, then env, then beside our own exe, then PATH,
 /// then one vground built earlier — and failing all of those, build one
-/// (`fetch`), unless `fetch` is false or `VGROUND_NO_FETCH` is set.
+/// (`fetch`), unless `fetch` is false or `V_NO_FETCH` or `VGROUND_NO_FETCH` is set.
 pub fn find_or_fetch(explicit: Option<&str>, fetch: bool) -> Result<String, String> {
     match find(explicit) {
         Ok(p) => Ok(p),
@@ -90,7 +93,7 @@ pub fn find_or_fetch(explicit: Option<&str>, fetch: bool) -> Result<String, Stri
         // fix, not a reason to download anything.
         Err(e) if explicit.is_some() => Err(e),
         Err(e) if !fetch || !crate::fetch::allowed() => {
-            Err(format!("{e} (Building it from source automatically is turned off by --no-fetch or VGROUND_NO_FETCH.)"))
+            Err(format!("{e} (Building it from source automatically is turned off by --no-fetch, V_NO_FETCH or VGROUND_NO_FETCH.)"))
         }
         Err(e) => crate::fetch::build()
             .map(|p| p.to_string_lossy().into_owned())
@@ -122,9 +125,7 @@ pub fn find(explicit: Option<&str>) -> Result<String, String> {
         }
     }
     candidates.push("gsbox".into());
-    if let Some(p) = crate::fetch::installed() {
-        candidates.push(p.to_string_lossy().into_owned());
-    }
+    candidates.extend(crate::fetch::installed().iter().map(|p| p.to_string_lossy().into_owned()));
 
     for c in candidates {
         if Command::new(&c).arg("--version").output().is_ok() {
@@ -137,6 +138,51 @@ pub fn find(explicit: Option<&str>) -> Result<String, String> {
          gsbox — install it, pass --gsbox <path>, or set VGROUND_GSBOX.",
         tried.join(", ")
     ))
+}
+
+/// What `--fetch` adds: the gsbox that was found, `gs`, copied beside this
+/// program, so that the folder can be copied to a machine with no network.
+/// Returns the one beside it, or `gs` where that folder cannot be written to.
+pub fn keep_beside(gs: &str) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate this program: {e}"))?;
+    let name = format!("gsbox{}", std::env::consts::EXE_SUFFIX);
+    let dest = exe.with_file_name(&name);
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    if version(&path(&dest)).is_some() {
+        return Ok(path(&dest));
+    }
+    // A bare name was found through PATH, which a copy needs spelled out.
+    let on_path = || {
+        let dirs = std::env::var_os("PATH")?;
+        std::env::split_paths(&dirs).map(|d| d.join(&name)).find(|p| p.is_file())
+    };
+    let src = Some(PathBuf::from(gs))
+        .filter(|p| p.is_file())
+        .or_else(on_path)
+        .ok_or_else(|| format!("{gs} runs, but its file was not found, so it cannot be copied beside this program"))?;
+    // Under another name until it has passed, so a half copy is never found.
+    let part = exe.with_file_name(format!("gsbox-{}{}", std::process::id(), std::env::consts::EXE_SUFFIX));
+    if let Err(e) = std::fs::copy(&src, &part) {
+        let _ = std::fs::remove_file(&part);
+        eprintln!(
+            "[vground] warn    gsbox could not be copied beside this program ({e}). This machine has it, but \
+             this folder alone does not carry it to another"
+        );
+        return Ok(gs.to_string());
+    }
+    let kept = selftest(&path(&part))
+        .map_err(|e| format!("a copy of {} failed the self-test, so it was not kept: {e}", src.display()))
+        .and_then(|_| std::fs::rename(&part, &dest).map_err(|e| format!("{}: {e}", dest.display())));
+    if let Err(e) = kept {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    // One vground built says where its source is, which the GPL asks of a copy.
+    if crate::fetch::installed().contains(&src) {
+        let _ = std::fs::copy(src.with_file_name("SOURCE.txt"), exe.with_file_name("gsbox-SOURCE.txt"));
+    }
+    eprintln!("[vground] copied  {} beside this program", src.display());
+    Ok(path(&dest))
 }
 
 // ─── rotation ────────────────────────────────────────────────────────────────

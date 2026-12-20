@@ -124,9 +124,13 @@ not prove.
 from go.dev and gsbox's source at a pinned commit, both SHA-256-pinned, then
 `go build`, then `--selftest`. That takes minutes and needs the network. In a
 pipeline, decide up front: run `vground --ensure-gsbox` once as a setup step,
-or set `VGROUND_NO_FETCH=1` so a missing gsbox is an immediate error rather
-than a surprise download. Moving the pin means rebuilding and re-running the
-self-test and the `--out-version` probes against the new gsbox.
+or set `V_NO_FETCH=1` so a missing gsbox is an immediate error rather
+than a surprise download. `--dry-run` never builds one: a ply is estimated
+without it, also with `V_NO_FETCH=1`; any other format is an error until there
+is one. `vground --fetch` also copies gsbox beside the program, which makes that
+folder complete for a machine with no network. Moving the pin
+means rebuilding and re-running the self-test and the `--out-version` probes
+against the new gsbox.
 
 ---
 

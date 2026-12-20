@@ -15,8 +15,8 @@
 //! the same name must fail rather than be trusted. Moving a pin means re-running
 //! the self-test and the container-version probes against the new build.
 //!
-//! The result lives in the user's data folder, not beside vground, so it
-//! needs no write access to wherever vground was unzipped.
+//! The result lives in the cache the sibling tools share, not beside vground,
+//! so it needs no write access to wherever vground was unzipped.
 
 use crate::sha256;
 use std::path::{Path, PathBuf};
@@ -41,35 +41,57 @@ const GO: [(&str, &str, &str, &str); 6] = [
 
 /// `VGROUND_NO_FETCH` set to anything but `0` turns the build off — for CI
 /// and air-gapped machines, where a silent multi-minute download is worse
-/// than an error.
+/// than an error. `V_NO_FETCH` does it for every sibling tool at once.
 pub fn allowed() -> bool {
     std::env::var("VGROUND_NO_FETCH").map_or(true, |v| v.trim() == "0")
+        && std::env::var("V_NO_FETCH").map_or(true, |v| matches!(v.trim(), "" | "0"))
 }
 
 fn exe_name() -> &'static str {
     if cfg!(windows) { "gsbox.exe" } else { "gsbox" }
 }
 
-fn data_dir() -> Option<PathBuf> {
-    let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
-    };
-    Some(base?.join("vground"))
+fn var(k: &str) -> Option<PathBuf> {
+    std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// Where a built gsbox is kept: one folder per pinned commit, so moving the
+/// Where gsbox is built and kept: `~/.cache/v-tools/gsbox`.
+fn home() -> Option<PathBuf> {
+    let cache = || var("HOME").map(|h| h.join(".cache"));
+    let base = if cfg!(windows) {
+        // Not LOCALAPPDATA: a program started by a packaged (Store) app sees a
+        // private copy of that folder, and what it keeps there nobody else finds.
+        var("USERPROFILE").map(|h| h.join(".cache")).or_else(cache)
+    } else {
+        var("XDG_CACHE_HOME").or_else(cache)
+    };
+    Some(base?.join("v-tools").join("gsbox"))
+}
+
+/// Where vground 0.4.0 kept it. Still looked in, no longer written to.
+fn old_home() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else {
+        var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local").join("share")))
+    };
+    Some(base?.join("vground").join("gsbox"))
+}
+
+/// Where a built gsbox may be: one folder per pinned commit, so moving the
 /// pin builds afresh instead of reusing a different gsbox.
-pub fn installed() -> Option<PathBuf> {
-    Some(data_dir()?.join("gsbox").join(&GSBOX_COMMIT[..12]).join(exe_name()))
+pub fn installed() -> Vec<PathBuf> {
+    [home(), old_home()].into_iter().flatten().map(kept_in).collect()
+}
+
+fn kept_in(home: PathBuf) -> PathBuf {
+    home.join(&GSBOX_COMMIT[..12]).join(exe_name())
 }
 
 /// Build gsbox and return its path. Progress goes to stderr.
 pub fn build() -> Result<PathBuf, String> {
-    let dest = installed().ok_or("cannot find a data folder (LOCALAPPDATA / HOME) to keep gsbox in")?;
+    let root = home().ok_or("cannot find a home folder (USERPROFILE / HOME) to keep gsbox in")?;
+    let dest = kept_in(root.clone());
     if dest.is_file() {
         return Ok(dest);
     }
@@ -79,7 +101,6 @@ pub fn build() -> Result<PathBuf, String> {
         .find(|g| g.0 == os && g.1 == arch)
         .ok_or_else(|| format!("no pinned Go toolchain for {os}/{arch}; install gsbox yourself and set VGROUND_GSBOX"))?;
 
-    let root = data_dir().unwrap();
     // Per-process, so two vground runs that both found nothing do not trip
     // over each other; whichever finishes second simply finds `dest` there.
     let work = root.join(format!("build-{}", std::process::id()));
@@ -98,7 +119,7 @@ fn build_in(work: &Path, dest: &Path, go_file: &str, go_sha: &str) -> Result<Pat
     eprintln!(
         "[vground] gsbox   not found — building gsbox {GSBOX_VERSION} (commit {}) from its official source.\n\
          [vground]         One time only: downloads ~80 MB (Go {}) and takes a few minutes.\n\
-         [vground]         To skip, put gsbox where vground can find it, or set VGROUND_NO_FETCH=1.",
+         [vground]         To skip, put gsbox where vground can find it, or set V_NO_FETCH=1.",
         &GSBOX_COMMIT[..7],
         GO_VERSION.trim_start_matches("go"),
     );
@@ -287,7 +308,7 @@ mod tests {
 
     #[test]
     fn the_install_folder_is_named_by_commit() {
-        if let Some(p) = installed() {
+        for p in installed() {
             assert!(p.to_string_lossy().contains(&GSBOX_COMMIT[..12]));
         }
     }
